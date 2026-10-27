@@ -19,9 +19,8 @@
 //!   output is stable across runs (byte-exact prompt-cache friendliness).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -68,18 +67,26 @@ impl OffloadSink for StubOffloadSink {
 pub struct ToolCtx {
     workspace: Arc<Workspace>,
     sink: Arc<dyn OffloadSink>,
+    /// Keeps a [`ToolCtx::stub`] workspace's temp directory alive; it is
+    /// removed when the last clone of the context drops. `None` for
+    /// [`ToolCtx::new`], whose workspace the caller owns.
+    _stub_root: Option<Arc<tempfile::TempDir>>,
 }
 
 impl ToolCtx {
     /// Build a context backed by the given workspace and offload sink.
     #[must_use]
     pub fn new(workspace: Arc<Workspace>, sink: Arc<dyn OffloadSink>) -> Self {
-        Self { workspace, sink }
+        Self {
+            workspace,
+            sink,
+            _stub_root: None,
+        }
     }
 
-    /// Build a context for tests and examples: an ephemeral temp-directory
-    /// [`Workspace`] (shared per process, intentionally leaked so it lives as
-    /// long as any context) plus the [`StubOffloadSink`]. Not for production
+    /// Build a context for tests and examples: a fresh temp-directory
+    /// [`Workspace`], removed when the last clone of the context drops, plus
+    /// the [`StubOffloadSink`]. Not for production
     /// runs — real runs build a [`ToolCtx`] via [`ToolCtx::new`] with a
     /// run-scoped workspace and a real sink (e.g.
     /// [`DiskOffloadSink`](crate::workspace::DiskOffloadSink)).
@@ -89,9 +96,16 @@ impl ToolCtx {
     /// That is only reachable in a broken test environment.
     #[must_use]
     pub fn stub() -> Self {
-        let workspace = Workspace::new(stub_workspace_root(), None)
+        let root = tempfile::Builder::new()
+            .prefix("harness-stub-workspace-")
+            .tempdir()
+            .expect("create stub workspace root under the system temp dir");
+        let workspace = Workspace::new(root.path(), None)
             .expect("stub workspace root is an existing directory");
-        Self::new(Arc::new(workspace), Arc::new(StubOffloadSink))
+        Self {
+            _stub_root: Some(Arc::new(root)),
+            ..Self::new(Arc::new(workspace), Arc::new(StubOffloadSink))
+        }
     }
 
     /// The run-scoped workspace. Tools resolve model-supplied paths through it
@@ -106,22 +120,6 @@ impl ToolCtx {
     pub fn offload(&self, contents: &str) -> PathBuf {
         self.sink.offload(contents)
     }
-}
-
-/// Process-wide ephemeral directory used as the root for [`ToolCtx::stub`]
-/// workspaces. Created once under the system temp directory and intentionally
-/// leaked (it lives for the whole process) so every stub context shares a
-/// valid, isolated root without pulling `tempfile` into the crate's runtime
-/// dependencies — `tempfile` stays a dev-dependency used only by tests.
-fn stub_workspace_root() -> &'static Path {
-    static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("harness-stub-workspace-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .expect("create stub workspace root under the system temp dir");
-        dir
-    })
 }
 
 /// The result of running a [`Tool`].
@@ -359,6 +357,23 @@ mod tests {
         let kept = detail.split('\n').next().unwrap();
         assert_eq!(kept.chars().count(), DETAIL_CAP);
         assert_eq!(result.offload_path, Some("<offload-stub>".into()));
+    }
+
+    #[test]
+    fn stub_workspace_root_is_removed_when_the_last_clone_drops() {
+        let ctx = ToolCtx::stub();
+        let root = ctx.workspace().root().to_path_buf();
+        assert!(root.is_dir());
+        let clone = ctx.clone();
+        drop(ctx);
+        assert!(root.is_dir(), "a live clone keeps the root");
+        drop(clone);
+        assert!(!root.exists(), "the root leaked: {}", root.display());
+        // Each stub gets its own root.
+        assert_ne!(
+            ToolCtx::stub().workspace().root(),
+            ToolCtx::stub().workspace().root()
+        );
     }
 
     #[test]
