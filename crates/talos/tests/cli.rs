@@ -159,6 +159,7 @@ async fn backend_error_via_refused_port_writes_store_record() {
         // port must fail the FIRST TURN (BackendError at run time), not
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         // The talos dispatch lanes export these into the talos process env
         // (inherited through cargo nextest) — scrub them so the recorded
         // `backend_settings` below is deterministic on every lane.
@@ -250,6 +251,7 @@ fn assert_resolved_backend_settings(
             num_ctx_source: Some("explicit".into()),
             max_tokens: Some(16384),
             max_tokens_source: Some("derived".into()),
+            keep_alive: None,
         }),
         "record.backend_settings must be the resolved construction settings"
     );
@@ -315,6 +317,7 @@ async fn transcript_flag_writes_pinned_seven_lines_on_backend_error() {
         // port must fail the FIRST TURN (BackendError at run time), not
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         // Isolate the implicit prune pass from the real state root — see the
@@ -469,6 +472,7 @@ async fn no_transcript_flag_writes_no_jsonl_and_is_silent() {
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -540,6 +544,7 @@ async fn bare_transcript_flag_defaults_into_state_dir() {
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -632,6 +637,7 @@ async fn explicit_transcript_path_is_not_redirected_to_state_dir() {
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -738,6 +744,7 @@ fn run_start_line(
         // Explicit `num_ctx` keeps the /api/show probe OFF (see
         // `backend_error_via_refused_port_writes_store_record`).
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -926,6 +933,7 @@ async fn wall_clock_secs_env_beats_default_and_flag_beats_env() {
             // still writes the full transcript including run_start.
             .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
             .env("OLLAMA_NUM_CTX", "32768")
+            .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
             .env_remove("OLLAMA_THINK")
             .env_remove("TALOS_BEDROCK")
             .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1023,6 +1031,7 @@ async fn compact_threshold_pct_env_beats_default_and_flag_beats_env() {
             // still writes the full transcript including run_start.
             .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
             .env("OLLAMA_NUM_CTX", "32768")
+            .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
             .env_remove("OLLAMA_THINK")
             .env_remove("TALOS_BEDROCK")
             .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1116,6 +1125,7 @@ async fn non_numeric_compact_threshold_pct_env_exits_1_with_json_error() {
     .env("OLLAMA_MODEL", "x")
     .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
     .env("OLLAMA_NUM_CTX", "32768")
+    .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
     .env_remove("OLLAMA_THINK")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1295,6 +1305,7 @@ fn valid_spec_via_file_input_backend_error_via_refused_port() {
         // port must fail the FIRST TURN (BackendError at run time), not
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         // Isolate the implicit prune pass from the real state root — see the
         // comment in `backend_error_via_refused_port_writes_store_record`.
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1619,6 +1630,7 @@ fn ralph_refused_ollama_exhausts_max_iterations_exit_20() {
         // port must fail the FIRST TURN (BackendError at run time), not
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         // `ralph` self-touches its own `talos-ralph` state dir (AC-19); point
         // it at an isolated state root rather than the real
         // `$HOME/.local/state/talos`.
@@ -1785,6 +1797,7 @@ fn spawn_prune_run(
     .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
     .env_remove("OLLAMA_THINK")
     .env("OLLAMA_NUM_CTX", "32768")
+    .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", &fx.state_home)
     .env("HOME", &fx.home)
@@ -2304,6 +2317,7 @@ async fn answer_mode_end_to_end_wires_the_read_only_run() {
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
         .env("HOME", dir.path())
@@ -2443,6 +2457,7 @@ fn run_instruction(
     .env("OLLAMA_MODEL", "x")
     .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
     .env("OLLAMA_NUM_CTX", "32768")
+    .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
     .env_remove("OLLAMA_THINK")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", dir.join("state-home"))
@@ -2776,6 +2791,7 @@ fn run_talos_mcp(extra: &[&str], token: Option<&str>, answer: bool) -> McpRun {
         .env("OLLAMA_MODEL", "x")
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -3172,6 +3188,7 @@ fn memory_run(flags: &[&str], kb_url: &str, kb_project_file: Option<&str>) -> Me
         .env("OLLAMA_MODEL", "x")
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env("OLLAMA_NUM_CTX", "32768")
+        .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -3554,5 +3571,137 @@ fn memory_flag_rejects_an_unknown_mode() {
     assert!(
         v["error"].as_str().unwrap_or("").contains("deny_once"),
         "{v}"
+    );
+}
+
+// ============================================================================
+// TALOS_OLLAMA_KEEP_ALIVE end to end
+// ============================================================================
+
+/// Spawn `talos run` against `base_url` with `TALOS_OLLAMA_KEEP_ALIVE` set to
+/// `keep_alive` (or removed). Returns the process output and the store path.
+fn run_with_keep_alive(
+    dir: &std::path::Path,
+    base_url: &str,
+    keep_alive: Option<&str>,
+) -> (std::process::Output, std::path::PathBuf) {
+    let store_path = dir.join("run.sqlite");
+    let offload_dir = dir.join("offload");
+    std::fs::create_dir_all(&offload_dir).unwrap();
+    let mut cmd = Command::new(TALOS_BIN);
+    cmd.args([
+        "run",
+        "--workspace",
+        dir.to_str().unwrap(),
+        "--run-store",
+        store_path.to_str().unwrap(),
+        "--offload-dir",
+        offload_dir.to_str().unwrap(),
+        "--task-id",
+        "cli-keep-alive",
+        "--attempt",
+        "1",
+        "--state-retention-days",
+        "0",
+    ])
+    .env("TALOS_BACKEND", "ollama")
+    .env("OLLAMA_MODEL", "x")
+    .env("OLLAMA_BASE_URL", base_url)
+    .env("OLLAMA_NUM_CTX", "32768")
+    .env_remove("OLLAMA_THINK")
+    .env_remove("TALOS_BEDROCK")
+    .env("XDG_STATE_HOME", dir.join("state-home"))
+    .env("HOME", dir)
+    .env_remove("TALOS_STATE_RETENTION_DAYS");
+    match keep_alive {
+        Some(v) => cmd.env("TALOS_OLLAMA_KEEP_ALIVE", v),
+        None => cmd.env_remove("TALOS_OLLAMA_KEEP_ALIVE"),
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn talos");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(valid_spec_json().as_bytes())
+        .unwrap();
+    (
+        child.wait_with_output().expect("wait for talos"),
+        store_path,
+    )
+}
+
+/// A mock Ollama whose `/api/chat` answers a non-retryable 400.
+async fn bad_request_ollama() -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "test"})),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Run against the mock; return the first `/api/chat` body and the
+/// recorded `backend_settings` JSON.
+async fn keep_alive_e2e(keep_alive: Option<&str>) -> (serde_json::Value, serde_json::Value) {
+    use harness::engine::run_id;
+    use harness::store::{RunStore as _, SqliteRunStore};
+    let server = bad_request_ollama().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (output, store_path) = run_with_keep_alive(dir.path(), &server.uri(), keep_alive);
+    assert_eq!(output.status.code(), Some(1), "400 must exit 1");
+    let received = server.received_requests().await.expect("captured");
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).expect("json body");
+    let store = SqliteRunStore::open(&store_path).expect("store");
+    let record = store
+        .load(&run_id("cli-keep-alive", 1))
+        .await
+        .expect("load")
+        .expect("record exists");
+    let settings = serde_json::to_value(record.backend_settings.expect("settings")).unwrap();
+    (body, settings)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keep_alive_duration_reaches_wire_and_record() {
+    let (body, settings) = keep_alive_e2e(Some("10m")).await;
+    assert_eq!(body["keep_alive"], "10m");
+    assert!(body["options"].get("keep_alive").is_none());
+    assert_eq!(settings["keep_alive"], "10m");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keep_alive_forever_is_a_number_on_the_wire_and_a_string_in_the_record() {
+    let (body, settings) = keep_alive_e2e(Some("-1")).await;
+    assert_eq!(body["keep_alive"], -1);
+    assert!(body["keep_alive"].is_number());
+    assert_eq!(settings["keep_alive"], "-1");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keep_alive_unset_is_absent_from_wire_and_record() {
+    let (body, settings) = keep_alive_e2e(None).await;
+    assert!(body.get("keep_alive").is_none());
+    assert!(settings.get("keep_alive").is_none());
+}
+
+#[test]
+fn keep_alive_invalid_exits_1_naming_var_and_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (output, _) = run_with_keep_alive(dir.path(), "http://127.0.0.1:1", Some("bogus"));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("TALOS_OLLAMA_KEEP_ALIVE") && stderr.contains("bogus"),
+        "{stderr}"
     );
 }

@@ -246,6 +246,7 @@
 //!   fallback); unset with a non-local base URL leaves `num_ctx` unset
 //!   (Ollama's own default).
 //! - `OLLAMA_THINK` — `off|on|low|medium|high|max`
+//! - `TALOS_OLLAMA_KEEP_ALIVE` — optional; integer seconds (`-1` forever, `0` unload now) or a duration like `10m`/`1h30m`; unset/empty omits the field. Not `OLLAMA_KEEP_ALIVE`, which is the Ollama server's own variable.
 //! - `TALOS_WALL_CLOCK_SECS` — optional `u64` seconds; **default `0`,
 //!   meaning unbounded**. Precedence: the `--wall-clock-secs` flag, then the
 //!   `TALOS_WALL_CLOCK_SECS` env, then the compiled default. When non-zero
@@ -342,7 +343,7 @@ use harness::memory::{Memory, MemoryMode};
 use harness::model::{
     AssistantTurn, BackendError, MaxTokensSource, ModelBackend, OutputCapResolution, TurnRequest,
 };
-use harness::ollama::{OllamaBackend, ThinkLevel};
+use harness::ollama::{KeepAlive, OllamaBackend, ThinkLevel};
 use harness::personal_kb::{
     KB_MCP_CONNECT_TIMEOUT, KbEndpoint, PREVENTION_TIMEOUT, PersonalKbMemory, resolve_kb_project,
 };
@@ -965,7 +966,8 @@ fn resolve_transcript_path(flag: Option<Option<PathBuf>>, state_dir: &Path) -> O
 /// RESOLVED construction values, never raw env — so the label can never
 /// disagree with the record): those are prompt-surface knobs that make
 /// otherwise-identical ollama transcripts incomparable if left unrecorded.
-/// `num_ctx_source` is deliberately NOT in the label. `Persistence.model_label`
+/// ` keep_alive=<value>` follows only when set (unset keeps the label
+/// exactly as before). `num_ctx_source` is deliberately NOT in the label. `Persistence.model_label`
 /// and the `Event::ModelCall` rows it feeds are UNCHANGED by this — only
 /// the transcript's `run_start.label` is affected.
 fn transcript_label(settings: &BackendSettings) -> String {
@@ -976,7 +978,12 @@ fn transcript_label(settings: &BackendSettings) -> String {
     let num_ctx = settings
         .num_ctx
         .map_or_else(|| "unset".to_string(), |n| n.to_string());
-    format!("{} think={think} num_ctx={num_ctx}", settings.model_label())
+    let mut label = format!("{} think={think} num_ctx={num_ctx}", settings.model_label());
+    if let Some(ka) = &settings.keep_alive {
+        label.push_str(" keep_alive=");
+        label.push_str(ka);
+    }
+    label
 }
 
 /// Map a [`RalphTerminal`] to the ralph exit-code contract.
@@ -1362,6 +1369,7 @@ fn build_anthropic_backend(
             num_ctx_source: None,
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         },
     ))
 }
@@ -1419,6 +1427,17 @@ async fn build_ollama_backend(
         }
     };
 
+    // `TALOS_OLLAMA_KEEP_ALIVE` (NOT the server's `OLLAMA_KEEP_ALIVE`) is
+    // validated in the same early block, before any probe.
+    let keep_alive: Option<KeepAlive> = match env("TALOS_OLLAMA_KEEP_ALIVE") {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<KeepAlive>().map_err(|_| {
+            format!(
+                "TALOS_OLLAMA_KEEP_ALIVE must be an integer number of seconds (e.g. -1, 0, 300) or a duration like 10m / 1h30m / 500ms, got \"{raw}\""
+            )
+        })?),
+        _ => None,
+    };
+
     // `OLLAMA_API_KEY` is used FOR THE PROBE ONLY (an empty string has no
     // meaning as a bearer token); the `with_api_key` call below keeps today's
     // exact behaviour (applied whenever the var is `Some`, even empty).
@@ -1444,6 +1463,9 @@ async fn build_ollama_backend(
     if let Some(level) = think {
         ollama = ollama.with_think(level);
     }
+    if let Some(ka) = &keep_alive {
+        ollama = ollama.with_keep_alive(ka.clone());
+    }
 
     let settings = BackendSettings {
         kind: BackendKind::Ollama,
@@ -1453,6 +1475,7 @@ async fn build_ollama_backend(
         num_ctx_source: num_ctx_source_for_record(&num_ctx),
         max_tokens: None,
         max_tokens_source: None,
+        keep_alive: keep_alive.as_ref().map(KeepAlive::as_env_string),
     };
     Ok((Backend::Ollama(ollama), settings))
 }
@@ -1484,6 +1507,7 @@ fn build_bedrock_backend(
             num_ctx_source: None,
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         },
     ))
 }
@@ -2684,6 +2708,7 @@ mod tests {
             num_ctx_source: None,
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         }
     }
 
@@ -3206,6 +3231,7 @@ mod tests {
             num_ctx_source: None,
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         assert_eq!(transcript_label(&anthropic), "claude-haiku-4-5");
 
@@ -3218,6 +3244,7 @@ mod tests {
                 num_ctx_source: num_ctx_source.map(str::to_string),
                 max_tokens: None,
                 max_tokens_source: None,
+                keep_alive: None,
             }
         };
         assert_eq!(
@@ -3239,6 +3266,7 @@ mod tests {
             num_ctx_source: num_ctx.is_some().then(|| "explicit".to_string()),
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         assert_eq!(
             transcript_label(&ollama(None, None)),
@@ -3593,7 +3621,8 @@ mod tests {
                 num_ctx: None,
                 num_ctx_source: None,
                 max_tokens: None,
-                max_tokens_source: None
+                max_tokens_source: None,
+                keep_alive: None,
             }
         );
     }
@@ -4015,6 +4044,111 @@ mod tests {
         );
     }
 
+    // ---- TALOS_OLLAMA_KEEP_ALIVE ----------------------------------------
+
+    /// Build the Ollama backend with a hermetic explicit `num_ctx` (no probe)
+    /// plus the given extra vars; returns the recorded `keep_alive`.
+    async fn keep_alive_setting(extra: &[(&str, &str)]) -> Result<Option<String>, String> {
+        let mut vars = vec![
+            ("TALOS_BACKEND", "ollama"),
+            ("OLLAMA_MODEL", "m"),
+            ("OLLAMA_NUM_CTX", "32768"),
+        ];
+        vars.extend_from_slice(extra);
+        let env = env_with(&vars);
+        backend_from_env(&env)
+            .await
+            .map(|(_, settings)| settings.keep_alive)
+    }
+
+    #[tokio::test]
+    async fn keep_alive_env_is_recorded_in_settings() {
+        assert_eq!(
+            keep_alive_setting(&[("TALOS_OLLAMA_KEEP_ALIVE", "10m")]).await,
+            Ok(Some("10m".to_string()))
+        );
+        assert_eq!(
+            keep_alive_setting(&[("TALOS_OLLAMA_KEEP_ALIVE", "-1")]).await,
+            Ok(Some("-1".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_alive_unset_or_blank_is_none() {
+        for v in [None, Some(""), Some("   ")] {
+            let extra: Vec<(&str, &str)> =
+                v.map_or_else(Vec::new, |x| vec![("TALOS_OLLAMA_KEEP_ALIVE", x)]);
+            assert_eq!(keep_alive_setting(&extra).await, Ok(None), "{v:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_alive_invalid_is_err_naming_var_and_value() {
+        let e = keep_alive_setting(&[("TALOS_OLLAMA_KEEP_ALIVE", "soon")])
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("TALOS_OLLAMA_KEEP_ALIVE") && e.contains("soon"),
+            "{e}"
+        );
+    }
+
+    /// The Ollama SERVER's own variable must never leak into the client knob.
+    #[tokio::test]
+    async fn server_side_ollama_keep_alive_is_not_read() {
+        assert_eq!(
+            keep_alive_setting(&[("OLLAMA_KEEP_ALIVE", "-1")]).await,
+            Ok(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_from_env_ollama_bad_keep_alive_fails_before_any_probe() {
+        let (port, head_rx) = fake_show_daemon(&serde_json::json!({
+            "general.architecture": "qwen35",
+            "qwen35.context_length": 262_144
+        }));
+        let base_url = format!("http://127.0.0.1:{port}");
+        let vars = [
+            ("TALOS_BACKEND", "ollama"),
+            ("OLLAMA_MODEL", "m"),
+            ("OLLAMA_BASE_URL", &base_url),
+            ("TALOS_OLLAMA_KEEP_ALIVE", "bogus"),
+        ];
+        let env = env_with(&vars);
+        let Err(e) = backend_from_env(&env).await else {
+            panic!("invalid TALOS_OLLAMA_KEEP_ALIVE must be Err")
+        };
+        assert!(e.contains("TALOS_OLLAMA_KEEP_ALIVE"), "{e}");
+        assert!(
+            head_rx.try_recv().is_err(),
+            "an invalid keep_alive must not trigger a probe"
+        );
+    }
+
+    #[test]
+    fn transcript_label_appends_keep_alive_only_when_set() {
+        let mut s = BackendSettings {
+            kind: BackendKind::Ollama,
+            model: "x".to_string(),
+            think: None,
+            num_ctx: Some(4096),
+            num_ctx_source: Some("explicit".to_string()),
+            max_tokens: None,
+            max_tokens_source: None,
+            keep_alive: Some("10m".to_string()),
+        };
+        assert_eq!(
+            transcript_label(&s),
+            "ollama:x think=unset num_ctx=4096 keep_alive=10m"
+        );
+        s.keep_alive = None;
+        assert_eq!(transcript_label(&s), "ollama:x think=unset num_ctx=4096");
+        s.kind = BackendKind::Bedrock;
+        s.keep_alive = Some("10m".to_string());
+        assert_eq!(transcript_label(&s), "bedrock:x");
+    }
+
     // An EMPTY `OLLAMA_API_KEY` is not a bearer token: the probe request
     // carries no `authorization` header at all.
     #[tokio::test]
@@ -4266,6 +4400,7 @@ mod tests {
             num_ctx_source: Some("explicit".to_string()),
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         let summary = build_run_summary(
             "BackendError",

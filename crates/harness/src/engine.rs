@@ -9512,6 +9512,7 @@ mod tests {
             num_ctx_source: Some("explicit".to_string()),
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         let backend = MockBackend::from_turns(vec![finish_call(
             "c-fin",
@@ -11195,6 +11196,7 @@ mod tests {
             num_ctx_source: Some("explicit".to_string()),
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         let mut record = make_minimal_record("bs-fc-task", 1);
         record.backend_settings = Some(s.clone());
@@ -11276,6 +11278,7 @@ mod tests {
             num_ctx_source: Some("explicit".to_string()),
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         let mut record = make_minimal_record("bs-crash-task", 1);
         record.backend_settings = Some(s.clone());

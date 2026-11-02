@@ -63,8 +63,8 @@ pub enum BackendKind {
 /// deserialize the `model` field the server returns), so this field is NOT
 /// proof of served identity (the `kb-02979` "engine LABEL != IDENTITY"
 /// lesson). Deliberately closed: exactly `kind`, `model`, `think`,
-/// `num_ctx`, `num_ctx_source`, `max_tokens`, and `max_tokens_source` — no
-/// api key, base URL, or credential field may ever be added here (the
+/// `num_ctx`, `num_ctx_source`, `max_tokens`, `max_tokens_source`, and
+/// `keep_alive` (omitted when unset) — no api key, base URL, or credential field may ever be added here (the
 /// record is a plaintext blob; the exact-key unit test pins that
 /// mechanically).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +110,13 @@ pub struct BackendSettings {
     /// explicit `null`.
     #[serde(default)]
     pub max_tokens_source: Option<String>,
+    /// The `TALOS_OLLAMA_KEEP_ALIVE` env spelling
+    /// ([`crate::ollama::KeepAlive::as_env_string`]); `None` = unset.
+    /// DELIBERATELY omitted when `None` (unlike the explicit-null sibling
+    /// fields) so unset records stay byte-identical and old records
+    /// deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<String>,
 }
 
 impl BackendSettings {
@@ -1398,6 +1405,7 @@ mod tests {
             num_ctx_source: None,
             max_tokens: None,
             max_tokens_source: None,
+            keep_alive: None,
         };
         let v: serde_json::Value = serde_json::to_value(&s).expect("serialize");
         let obj = v.as_object().expect("must be an object");
@@ -1438,6 +1446,29 @@ mod tests {
         );
     }
 
+    /// With `keep_alive` set the wire shape is exactly eight keys, and JSON
+    /// lacking the key (every record written before the field) reads `None`.
+    #[test]
+    fn backend_settings_keep_alive_is_the_eighth_key_and_legacy_reads_none() {
+        let s = BackendSettings {
+            kind: BackendKind::Ollama,
+            model: "m".to_string(),
+            think: None,
+            num_ctx: None,
+            num_ctx_source: None,
+            max_tokens: None,
+            max_tokens_source: None,
+            keep_alive: Some("10m".to_string()),
+        };
+        let v = serde_json::to_value(&s).expect("serialize");
+        assert_eq!(v.as_object().unwrap().len(), 8);
+        assert_eq!(v["keep_alive"], "10m");
+        let mut legacy = v.clone();
+        legacy.as_object_mut().unwrap().remove("keep_alive");
+        let back: BackendSettings = serde_json::from_value(legacy).expect("legacy");
+        assert_eq!(back.keep_alive, None);
+    }
+
     /// `model_label` returns BYTE-IDENTICAL labels to the second tuple
     /// element `backend_from_env` used to return per provider.
     #[test]
@@ -1451,6 +1482,7 @@ mod tests {
                 num_ctx_source: None,
                 max_tokens: None,
                 max_tokens_source: None,
+                keep_alive: None,
             }
         }
         assert_eq!(
@@ -1503,6 +1535,7 @@ mod tests {
             num_ctx_source: Some("explicit".to_string()),
             max_tokens: Some(986_188),
             max_tokens_source: Some("derived".to_string()),
+            keep_alive: Some("10m".to_string()),
         });
         round_trip(&r);
     }

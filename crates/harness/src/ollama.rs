@@ -97,6 +97,96 @@ use crate::model::{
 // Public adapter
 // ============================================================================
 
+/// The value of the `keep_alive` request field — how long Ollama keeps the
+/// model loaded after the response.
+///
+/// Parsed from the `TALOS_OLLAMA_KEEP_ALIVE` env value (see [`FromStr`]):
+/// a bare integer is [`Self::Seconds`] (`-1` forever, `0` unload now), a
+/// Go-style duration such as `10m` or `1h30m` is [`Self::Duration`].
+///
+/// Serialization is hand-written: `Seconds(n)` goes out as a JSON NUMBER and
+/// `Duration(s)` as a JSON STRING, so a bare-integer value such as `-1`/`0`
+/// never depends on Ollama's string-to-int fallback. The field is omitted
+/// entirely when [`OllamaBackend::with_keep_alive`] was never called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepAlive {
+    /// Integer seconds (`-1` = keep loaded forever, `0` = unload right away).
+    Seconds(i64),
+    /// A Go-style duration string, e.g. `"10m"`, kept verbatim.
+    Duration(String),
+}
+
+impl Serialize for KeepAlive {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Seconds(n) => serializer.serialize_i64(*n),
+            Self::Duration(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+impl KeepAlive {
+    /// The `TALOS_OLLAMA_KEEP_ALIVE` env spelling of this value — what a run
+    /// record stores. Normalizing: `+10` parses to `Seconds(10)` and records
+    /// as `"10"`.
+    #[must_use]
+    pub fn as_env_string(&self) -> String {
+        match self {
+            Self::Seconds(n) => n.to_string(),
+            Self::Duration(s) => s.clone(),
+        }
+    }
+}
+
+/// Does `s` match `-?` then one or more `<digits>[.<digits>]<unit>` groups?
+fn is_go_duration(s: &str) -> bool {
+    let mut rest = s.strip_prefix('-').unwrap_or(s);
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let int_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if int_len == 0 {
+            return false;
+        }
+        rest = &rest[int_len..];
+        if let Some(frac) = rest.strip_prefix('.') {
+            let frac_len = frac.bytes().take_while(u8::is_ascii_digit).count();
+            if frac_len == 0 {
+                return false;
+            }
+            rest = &frac[frac_len..];
+        }
+        // Longest units first so `ms` is not read as `m` + stray `s`.
+        let Some(after) = ["ns", "us", "ms", "s", "m", "h"]
+            .iter()
+            .find_map(|u| rest.strip_prefix(u))
+        else {
+            return false;
+        };
+        rest = after;
+    }
+    true
+}
+
+impl std::str::FromStr for KeepAlive {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let t = s.trim();
+        if let Ok(n) = t.parse::<i64>() {
+            return Ok(Self::Seconds(n));
+        }
+        if is_go_duration(t) {
+            return Ok(Self::Duration(t.to_string()));
+        }
+        Err(format!("invalid keep_alive {s:?}"))
+    }
+}
+
 /// How hard Ollama should "think" for a turn — the value of the `think`
 /// request field.
 ///
@@ -165,7 +255,8 @@ impl ThinkLevel {
 /// Construct with [`Self::new`] (model id + base URL) and layer optional
 /// configuration via the builder methods: [`Self::with_api_key`] (cloud auth),
 /// [`Self::with_num_ctx`] (context window + the pre-flight guard), and
-/// [`Self::with_think`] (reasoning depth).
+/// [`Self::with_think`] (reasoning depth), and [`Self::with_keep_alive`]
+/// (how long the model stays loaded after the response).
 ///
 /// Does not derive [`Debug`] on purpose: the api key must not show up in a
 /// formatter chain (panic messages, `dbg!`, structured logs).
@@ -176,6 +267,7 @@ pub struct OllamaBackend {
     api_key: Option<String>,
     num_ctx: Option<u32>,
     think: Option<ThinkLevel>,
+    keep_alive: Option<KeepAlive>,
 }
 
 impl OllamaBackend {
@@ -201,6 +293,7 @@ impl OllamaBackend {
             api_key: None,
             num_ctx: None,
             think: None,
+            keep_alive: None,
         }
     }
 
@@ -238,6 +331,14 @@ impl OllamaBackend {
     #[must_use]
     pub fn with_think(mut self, think: ThinkLevel) -> Self {
         self.think = Some(think);
+        self
+    }
+
+    /// Set the `keep_alive` request field. When never called, the key is
+    /// omitted from the wire entirely (the server default applies).
+    #[must_use]
+    pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
+        self.keep_alive = Some(keep_alive);
         self
     }
 }
@@ -322,7 +423,13 @@ impl ModelBackend for OllamaBackend {
         // Build first: request assembly is fallible (an unresolvable
         // tool-result `call_id` is a Protocol error we must catch *before*
         // touching the network).
-        let body = build_request_body(&self.model, self.num_ctx, self.think, req)?;
+        let body = build_request_body(
+            &self.model,
+            self.num_ctx,
+            self.think,
+            self.keep_alive.as_ref(),
+            req,
+        )?;
 
         // Pre-flight context guard. Ollama SILENTLY drops the oldest messages
         // on context overflow with no response signal (ollama/ollama#11885),
@@ -756,6 +863,9 @@ struct RequestBody<'a> {
     /// Omitted entirely when [`OllamaBackend::with_think`] was never called.
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<ThinkLevel>,
+    /// Top-level (never inside `options`); omitted unless set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<&'a KeepAlive>,
     options: Options<'a>,
 }
 
@@ -822,6 +932,7 @@ fn build_request_body<'a>(
     model: &'a str,
     num_ctx: Option<u32>,
     think: Option<ThinkLevel>,
+    keep_alive: Option<&'a KeepAlive>,
     req: &'a TurnRequest<'a>,
 ) -> Result<RequestBody<'a>, BackendError> {
     let mut messages: Vec<WireMessage<'a>> = Vec::new();
@@ -933,6 +1044,7 @@ fn build_request_body<'a>(
         stream: false,
         tools,
         think,
+        keep_alive,
         options: Options {
             num_predict: req.params.max_tokens,
             temperature: req.params.temperature,
@@ -1311,9 +1423,9 @@ fn map_error_status(status: StatusCode, body_text: &str) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::{
-        MIN_OUTPUT_CAP, OUTPUT_TOKEN_MARGIN, OllamaBackend, ThinkLevel, classify_transport_error,
-        derive_max_tokens, extract_error_message, map_stop_reason,
-        ollama_usage_inconsistency_warning,
+        KeepAlive, MIN_OUTPUT_CAP, OUTPUT_TOKEN_MARGIN, OllamaBackend, ThinkLevel,
+        build_request_body, classify_transport_error, derive_max_tokens, extract_error_message,
+        map_stop_reason, ollama_usage_inconsistency_warning,
     };
     use crate::model::{
         BackendError, ContentBlock, DEFAULT_MAX_TOKENS, MaxTokensSource, Message, ModelBackend,
@@ -2342,6 +2454,145 @@ mod tests {
         // Re-pinned here: `as_str("off")` and the wire form (`false`) must
         // never be conflated — the record carries the env spelling.
         assert_eq!(serde_json::to_value(ThinkLevel::Off).unwrap(), json!(false));
+    }
+
+    // ---- keep_alive --------------------------------------------------------
+
+    /// Byte-identity guard: with no optional knobs set, the serialized
+    /// request body is exactly this literal (captured on the pre-`keep_alive`
+    /// HEAD). Do not edit the literal to accommodate new fields.
+    #[test]
+    fn request_body_without_optional_knobs_is_byte_identical() {
+        let messages = user_hi();
+        let tools: Vec<Value> = vec![];
+        let p = SamplingParams {
+            max_tokens: 1024,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = simple_req(&messages, &tools, &p);
+        let body = build_request_body("m", None, None, None, &req).unwrap();
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":1024}}"#
+        );
+        assert!(
+            serde_json::to_value(&body)
+                .unwrap()
+                .get("keep_alive")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn keep_alive_parse_table() {
+        for ok in ["10m", "1h30m", "500ms", "-5m", "0.5h", "0s"] {
+            assert_eq!(
+                ok.parse::<KeepAlive>(),
+                Ok(KeepAlive::Duration(ok.to_string())),
+                "{ok}"
+            );
+        }
+        assert_eq!(
+            " 10m ".parse::<KeepAlive>(),
+            Ok(KeepAlive::Duration("10m".into()))
+        );
+        assert_eq!("300".parse::<KeepAlive>(), Ok(KeepAlive::Seconds(300)));
+        assert_eq!("-1".parse::<KeepAlive>(), Ok(KeepAlive::Seconds(-1)));
+        assert_eq!("0".parse::<KeepAlive>(), Ok(KeepAlive::Seconds(0)));
+        assert_eq!("+10".parse::<KeepAlive>(), Ok(KeepAlive::Seconds(10)));
+        assert_eq!("-0".parse::<KeepAlive>(), Ok(KeepAlive::Seconds(0)));
+        for bad in [
+            "10x",
+            "abc",
+            "1.5",
+            "m",
+            "10 m",
+            "--1",
+            "1h-30m",
+            ".5h",
+            "10M",
+            "99999999999999999999",
+            "",
+            "   ",
+            "-",
+            "1.m",
+        ] {
+            let e = bad.parse::<KeepAlive>().unwrap_err();
+            assert!(e.contains(&format!("{bad:?}")), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn keep_alive_serializes_numbers_and_strings() {
+        assert_eq!(
+            serde_json::to_value(KeepAlive::Seconds(-1)).unwrap(),
+            json!(-1)
+        );
+        assert_eq!(
+            serde_json::to_value(KeepAlive::Seconds(0)).unwrap(),
+            json!(0)
+        );
+        assert_eq!(
+            serde_json::to_value(KeepAlive::Duration("10m".into())).unwrap(),
+            json!("10m")
+        );
+        assert_eq!(KeepAlive::Seconds(-1).as_env_string(), "-1");
+        assert_eq!(KeepAlive::Duration("1h30m".into()).as_env_string(), "1h30m");
+        assert_eq!("+10".parse::<KeepAlive>().unwrap().as_env_string(), "10");
+    }
+
+    /// Run one turn with `keep_alive` (or none) and return the parsed body.
+    async fn keep_alive_body(keep_alive: Option<&str>) -> Value {
+        let server = MockServer::start().await;
+        mount_success(
+            &server,
+            &json!({
+                "message": {"role": "assistant", "content": "ok"},
+                "done": true, "done_reason": "stop",
+                "prompt_eval_count": 1, "eval_count": 1
+            })
+            .to_string(),
+        )
+        .await;
+        let messages = user_hi();
+        let tools: Vec<Value> = vec![];
+        let p = params();
+        let req = simple_req(&messages, &tools, &p);
+        let mut backend = OllamaBackend::new("m", server.uri());
+        if let Some(k) = keep_alive {
+            backend = backend.with_keep_alive(k.parse().unwrap());
+        }
+        backend.turn(&req).await.expect("turn ok");
+        let received = server.received_requests().await.unwrap();
+        serde_json::from_slice(&received[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn keep_alive_duration_goes_out_as_top_level_string() {
+        let parsed = keep_alive_body(Some("10m")).await;
+        assert_eq!(parsed["keep_alive"], "10m");
+        assert!(parsed["options"].get("keep_alive").is_none());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_forever_goes_out_as_number() {
+        let parsed = keep_alive_body(Some("-1")).await;
+        assert_eq!(parsed["keep_alive"], -1);
+        assert!(parsed["keep_alive"].is_number());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_zero_goes_out_as_number() {
+        let parsed = keep_alive_body(Some("0")).await;
+        assert_eq!(parsed["keep_alive"], 0);
+        assert!(parsed["keep_alive"].is_number());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_absent_when_not_set() {
+        let parsed = keep_alive_body(None).await;
+        assert!(parsed.get("keep_alive").is_none());
     }
 
     // ---- (g) context guard -------------------------------------------------
