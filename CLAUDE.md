@@ -51,6 +51,17 @@ this, not in spite of it.
   and pre-push quality gates so headless agents can "run wild" without a human
   reviewing every line. (The gate stack is in place — see Quality gates below.)
 
+## Ollama cloud model pages — re-check pricing here
+
+Ollama's cloud prices change, but its library pages are stable URLs, so check prices there rather than trusting a copied number. Each page lists per-1M input / cached-input / output prices, context length and capability tags. Our lanes and candidates:
+
+- [glm-5.3](https://ollama.com/library/glm-5.3) — `talos-glm`
+- [glm-5.3-flash](https://ollama.com/library/glm-5.3-flash) — `talos-glm-flash`
+- [mistral-large-4](https://ollama.com/library/mistral-large-4) — candidate (smoke-tested 2026-11-02); caps output at 262,144 tokens, so talos at `OLLAMA_NUM_CTX=1048576` fails its first turn (derived `max_tokens` exceeds the cap)
+- [deepseek-v4.1-flash](https://ollama.com/library/deepseek-v4.1-flash) — candidate (smoke-tested 2026-11-02); has separate peak and off-peak prices
+
+Prices as read on 2026-11-02 (per 1M tokens, input / cached / output): glm-5.3 $1.40 / $0.26 / $4.40; glm-5.3-flash $0.15 / $0.03 / $0.50; mistral-large-4 $0.70 / $0.07 / $2.10; deepseek-v4.1-flash peak $0.30 / $0.006 / $1.20, off-peak $0.15 / $0.003 / $0.60.
+
 ## Model capability reference — SWE-bench Pro
 
 For engine-routing decisions. Always compare within a SINGLE leaderboard — cross-harness/scaffold numbers vary widely (the same model was reported anywhere from 63% to 80% across sources), so mixed-source comparisons are meaningless.
