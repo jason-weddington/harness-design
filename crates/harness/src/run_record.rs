@@ -105,7 +105,7 @@ pub struct BackendSettings {
     #[serde(default)]
     pub max_tokens: Option<u32>,
     /// How [`Self::max_tokens`] was produced: `"explicit"`, `"table"`,
-    /// `"derived"`, or `"fallback"` (from
+    /// `"derived"`, `"clamped"`, or `"fallback"` (from
     /// [`crate::model::MaxTokensSource::as_str`]). `None` serializes as
     /// explicit `null`.
     #[serde(default)]

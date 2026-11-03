@@ -38,7 +38,7 @@
 //!   `kind`, `model`, `think`, `num_ctx`, `num_ctx_source`, `max_tokens`,
 //!   `max_tokens_source` of the backend the run was CONSTRUCTED with, where
 //!   `max_tokens`/`max_tokens_source` are the turn-1 output-cap resolution
-//!   and its provenance (`"explicit"`/`"table"`/`"derived"`/`"fallback"`);
+//!   and its provenance (`"explicit"`/`"table"`/`"derived"`/`"clamped"`/`"fallback"`);
 //!   `null` for the no-persistence
 //!   [`crate::engine::run`] path — additive when it landed, and now simply
 //!   part of the v2 wire), `resume` (`true` for both [`crate::engine::ResumeMode::Crash`] and
@@ -56,7 +56,10 @@
 //!   iteration 1's cap by construction; the per-iteration value rides each
 //!   `model_request`), `max_tokens_source` (`"explicit"` when overridden,
 //!   else the [`crate::model::MaxTokensSource::as_str`] of that same
-//!   resolution), `mode`
+//!   resolution: `"explicit"`/`"table"`/`"derived"`/`"clamped"`/`"fallback"`;
+//!   on an Ollama run a per-iteration `max_tokens` of exactly 131072 means
+//!   the clamp was active, and the pre-clamp value is
+//!   `num_ctx - prompt_tokens - 16384`), `mode`
 //!   — `"answer"` when the run has an answer schema configured, `"build"`
 //!   otherwise, so an audit can select answer runs without inspecting the
 //!   schema — `change_observer` (the configured

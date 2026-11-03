@@ -246,6 +246,7 @@
 //!   fallback); unset with a non-local base URL leaves `num_ctx` unset
 //!   (Ollama's own default).
 //! - `OLLAMA_THINK` — `off|on|low|medium|high|max`
+//! - `TALOS_MAX_TOKENS` — optional positive `u32`; the env equivalent of `--max-tokens` for `talos run` only (every backend); the flag wins; an invalid or zero value exits 1.
 //! - `TALOS_OLLAMA_KEEP_ALIVE` — optional; integer seconds (`-1` forever, `0` unload now) or a duration like `10m`/`1h30m`; unset/empty omits the field. Not `OLLAMA_KEEP_ALIVE`, which is the Ollama server's own variable.
 //! - `TALOS_WALL_CLOCK_SECS` — optional `u64` seconds; **default `0`,
 //!   meaning unbounded**. Precedence: the `--wall-clock-secs` flag, then the
@@ -579,7 +580,10 @@ struct RunArgs {
     /// per-model cap each iteration (Ollama derives it from the pinned
     /// `num_ctx` and the previous turn's prompt size; Anthropic/Bedrock read
     /// their published per-model tables; anything else falls back to
-    /// `harness::engine::DEFAULT_MAX_TOKENS`). SET means **override**: the
+    /// `harness::engine::DEFAULT_MAX_TOKENS`). Ollama's derived value is
+    /// clamped to 131072 (source `clamped`) so cloud models with an output
+    /// cap below their context don't reject turn 1. The env equivalent is
+    /// `TALOS_MAX_TOKENS` (the flag wins). SET means **override**: the
     /// flagged value wins verbatim on every iteration and no backend
     /// resolution happens — the same unset-vs-verbatim contract
     /// `OLLAMA_NUM_CTX` holds for the context window.
@@ -1278,6 +1282,32 @@ fn resolve_wall_clock_secs(flag: Option<u64>, env: &impl Fn(&str) -> Option<Stri
 fn resolve_token_budget(flag: Option<u64>, env: &impl Fn(&str) -> Option<String>) -> u64 {
     flag.or_else(|| env("TALOS_TOKEN_BUDGET").and_then(|v| v.parse::<u64>().ok()))
         .unwrap_or(DEFAULT_TOKEN_BUDGET)
+}
+
+/// Resolve the `run` output-token override: `--max-tokens` flag verbatim >
+/// `TALOS_MAX_TOKENS` env > `None` (resolve per backend). Unset, empty or
+/// whitespace-only env is `None`; anything else must parse as a positive
+/// `u32` or this FAILS CLOSED (an operator who set it meant it).
+fn resolve_max_tokens(
+    flag: Option<u32>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<u32>, String> {
+    if flag.is_some() {
+        return Ok(flag);
+    }
+    let Some(raw) = env("TALOS_MAX_TOKENS") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err(format!(
+            "TALOS_MAX_TOKENS must be a positive integer (u32), got \"{raw}\""
+        )),
+    }
 }
 
 /// Resolve the ralph wall-clock budget: `flag > TALOS_RALPH_WALL_CLOCK_SECS
@@ -2191,6 +2221,13 @@ async fn run_cmd(args: RunArgs) {
 
     // 3. Select model backend from environment.
     let env_accessor = |k: &str| std::env::var(k).ok();
+    let max_tokens = match resolve_max_tokens(args.max_tokens, &env_accessor) {
+        Ok(v) => v,
+        Err(e) => {
+            stderr_json_error(&e);
+            std::process::exit(1);
+        }
+    };
     let (backend, settings) = match backend_from_env(&env_accessor).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -2204,7 +2241,7 @@ async fn run_cmd(args: RunArgs) {
     //     and provenance. `--max-tokens` wins verbatim (`explicit`); unset,
     //     the backend's turn-1 rule resolves (Ollama with a pinned `num_ctx`
     //     derives `num_ctx - OUTPUT_TOKEN_MARGIN`).
-    let settings = stamp_max_tokens(settings, args.max_tokens, backend.output_cap(None));
+    let settings = stamp_max_tokens(settings, max_tokens, backend.output_cap(None));
 
     // 4. Resolve run-artifact paths (default to XDG state dir outside the workspace).
     let state_dir = talos_state_dir(&args.task_id);
@@ -2354,7 +2391,7 @@ async fn run_cmd(args: RunArgs) {
                     .with_answer_schema(compiled)
                     .with_wall_clock_secs(wall_clock_secs)
                     .with_token_budget(token_budget),
-                args.max_tokens,
+                max_tokens,
             )
             .with_max_nudges(0);
             (answer_registry(None), config)
@@ -2378,7 +2415,7 @@ async fn run_cmd(args: RunArgs) {
             let config = with_flagged_max_tokens(
                 base.with_wall_clock_secs(wall_clock_secs)
                     .with_token_budget(token_budget),
-                args.max_tokens,
+                max_tokens,
             );
             (tools, config)
         }
@@ -2397,14 +2434,14 @@ async fn run_cmd(args: RunArgs) {
                         .with_checks(runner)
                         .with_wall_clock_secs(wall_clock_secs)
                         .with_token_budget(token_budget),
-                    args.max_tokens,
+                    max_tokens,
                 )
             } else {
                 with_flagged_max_tokens(
                     RunConfig::new(seed, args.max_iterations)
                         .with_wall_clock_secs(wall_clock_secs)
                         .with_token_budget(token_budget),
-                    args.max_tokens,
+                    max_tokens,
                 )
             };
             (tools, config)
@@ -2666,10 +2703,10 @@ mod tests {
         build_checks_runner, build_ralph_summary, build_run_summary, exit_code, load_answer_schema,
         make_run_seed, num_ctx_source_for_record, num_ctx_stderr_line, outcome_str,
         prune_report_json, prune_state_root, ralph_exit_code, ralph_terminal_str,
-        resolve_compact_threshold_pct, resolve_ralph_wall_clock_secs, resolve_state_retention_days,
-        resolve_token_budget, resolve_transcript_path, resolve_wall_clock_secs, stamp_max_tokens,
-        touch_dir_mtime, transcript_label, validate_mode_flags, with_flagged_max_tokens,
-        write_ralph_error_detail,
+        resolve_compact_threshold_pct, resolve_max_tokens, resolve_ralph_wall_clock_secs,
+        resolve_state_retention_days, resolve_token_budget, resolve_transcript_path,
+        resolve_wall_clock_secs, stamp_max_tokens, touch_dir_mtime, transcript_label,
+        validate_mode_flags, with_flagged_max_tokens, write_ralph_error_detail,
     };
     use super::{MemoryMode, build_memory};
     use super::{
@@ -2853,6 +2890,43 @@ mod tests {
         });
         assert_eq!(ollama.max_tokens, Some(16_384));
         assert_eq!(ollama.max_tokens_source.as_deref(), Some("derived"));
+
+        // A Clamped resolution stamps "clamped"; a flag over it stays explicit.
+        let clamped = OutputCapResolution {
+            max_tokens: 131_072,
+            source: MaxTokensSource::Clamped,
+        };
+        let c = stamp_max_tokens(default_settings(), None, clamped);
+        assert_eq!(c.max_tokens, Some(131_072));
+        assert_eq!(c.max_tokens_source.as_deref(), Some("clamped"));
+        let f = stamp_max_tokens(default_settings(), Some(4096), clamped);
+        assert_eq!(f.max_tokens, Some(4096));
+        assert_eq!(f.max_tokens_source.as_deref(), Some("explicit"));
+    }
+
+    #[test]
+    fn resolve_max_tokens_pins_flag_env_and_failures() {
+        let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_string);
+        assert_eq!(
+            resolve_max_tokens(Some(4096), &env(Some("999"))),
+            Ok(Some(4096))
+        );
+        assert_eq!(resolve_max_tokens(None, &env(Some("8192"))), Ok(Some(8192)));
+        assert_eq!(
+            resolve_max_tokens(None, &env(Some(" 8192 "))),
+            Ok(Some(8192))
+        );
+        assert_eq!(
+            resolve_max_tokens(None, &env(Some("+8192"))),
+            Ok(Some(8192))
+        );
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(resolve_max_tokens(None, &env(unset)), Ok(None));
+        }
+        for raw in ["abc", "-1", "0", "4294967296"] {
+            let e = resolve_max_tokens(None, &env(Some(raw))).unwrap_err();
+            assert!(e.contains("TALOS_MAX_TOKENS") && e.contains(raw), "{e}");
+        }
     }
 
     // ---- exit_code: all 6 arms ----------------------------------------

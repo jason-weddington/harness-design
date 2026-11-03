@@ -3125,7 +3125,8 @@ const COMPACT_STUB_PREFIX: &str = "[compacted at iteration ";
 /// whole window. Varying THIS knob at a fixed window — and never shrinking
 /// `OLLAMA_NUM_CTX` — is the only clean way to force, disable, or A/B the
 /// trigger: the window also moves the derived per-turn output cap
-/// (`limit - prompt - OUTPUT_TOKEN_MARGIN`, see `ollama::derive_max_tokens`),
+/// (`limit - prompt - OUTPUT_TOKEN_MARGIN`, clamped at `MAX_DERIVED_OUTPUT_CAP`,
+/// see `ollama::derive_max_tokens`),
 /// so shrinking the window confounds the trigger with the cap and the
 /// result is uninterpretable.
 ///
@@ -3133,7 +3134,7 @@ const COMPACT_STUB_PREFIX: &str = "[compacted at iteration ";
 /// Design 08 originally said the reserve "is the same number the output cap
 /// resolves to, so trigger and cap share one budget". Implemented literally
 /// that is a tautology, because the derived Ollama cap IS
-/// `limit - prompt - OUTPUT_TOKEN_MARGIN`: adding it back to the prompt
+/// `limit - prompt - OUTPUT_TOKEN_MARGIN` (clamped at `MAX_DERIVED_OUTPUT_CAP`): adding it back to the prompt
 /// cancels the only pressure-sensitive term and leaves
 /// `limit - OUTPUT_TOKEN_MARGIN >= 90% of limit`, i.e. a constant true for
 /// every `limit >= 163_840`. Both fleet windows (`262_144` and `1_048_576`)
@@ -4658,7 +4659,7 @@ async fn run_loop_body(
         // measured a raw prompt from. The trigger is the raw prompt
         // against the window alone; `turn_cap` is deliberately NOT added
         // as a reserve (see `should_compact` — the derived cap is
-        // `limit - prompt - margin`, so adding it back cancels the
+        // `limit - prompt - margin`, clamped at MAX_DERIVED_OUTPUT_CAP, so adding it back cancels the
         // prompt and makes the trigger unconditionally true).
         // A tier-0 outcome (nothing changed) is SILENT: no event, no
         // counter — the walk was cheap and the history is byte-identical.
@@ -18186,9 +18187,15 @@ mod tests {
     fn should_compact_does_not_telescope_to_a_constant_on_derived_caps() {
         for limit in [262_144_u32, 1_048_576_u32] {
             let tiny_prompt = u64::from(limit) / 100; // ~1% of the window
-            let derived_cap =
-                crate::ollama::derive_max_tokens(Some(limit), u32::try_from(tiny_prompt).ok())
-                    .max_tokens;
+            // The UNCLAMPED formula: the production cap is additionally
+            // limited to MAX_DERIVED_OUTPUT_CAP, which would defeat this
+            // precondition.
+            let derived_cap = u32::try_from(
+                u64::from(limit)
+                    .saturating_sub(tiny_prompt)
+                    .saturating_sub(u64::from(crate::ollama::OUTPUT_TOKEN_MARGIN)),
+            )
+            .unwrap_or(u32::MAX);
             // The bug: prompt + derived_cap is independent of the prompt.
             assert!(
                 should_compact(

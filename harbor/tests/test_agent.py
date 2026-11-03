@@ -34,6 +34,7 @@ FORWARDED = [
     "OLLAMA_API_KEY",
     "OLLAMA_NUM_CTX",
     "OLLAMA_THINK",
+    "TALOS_MAX_TOKENS",
 ]
 
 
@@ -447,6 +448,20 @@ def test_env_forwarding_ollama(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "OLLAMA_THINK": "high",
         "TALOS_TOKEN_BUDGET": "5",
     }
+
+
+def test_env_forwarding_ollama_max_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TALOS_BACKEND", "ollama")
+    monkeypatch.setenv("TALOS_MAX_TOKENS", "131072")
+    assert forwarded(tmp_path)["TALOS_MAX_TOKENS"] == "131072"
+
+
+def test_env_forwarding_anthropic_skips_max_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("TALOS_MAX_TOKENS", "131072")
+    assert "TALOS_MAX_TOKENS" not in forwarded(tmp_path)
 
 
 def test_env_forwarding_bedrock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

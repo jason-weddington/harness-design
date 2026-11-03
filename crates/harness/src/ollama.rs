@@ -362,6 +362,15 @@ pub const OUTPUT_TOKEN_MARGIN: u32 = 16_384;
 /// too full.
 pub const MIN_OUTPUT_CAP: u32 = 4_096;
 
+/// WHY `131_072`: the ceiling on a DERIVED cap. No single agent turn writes
+/// anywhere near 131k tokens, but at `OLLAMA_NUM_CTX=1048576` the raw
+/// derivation is ~1,032,192, and Ollama cloud models whose output cap is
+/// below their context (mistral-large-4 caps at 262,144, deepseek-v4.1-flash
+/// at 393,216) reject such a `num_predict` with HTTP 400 on turn 1. glm-5.3
+/// accepts the oversized value, which is why it went unnoticed. A fixed
+/// ceiling works with zero config on any model.
+pub const MAX_DERIVED_OUTPUT_CAP: u32 = 131_072;
+
 /// Pure derivation of the per-turn output cap from the context budget —
 /// the whole Ollama mechanism (Ollama advertises NO output limit of any
 /// kind, only `context_length`; `num_predict` is a client-side ceiling
@@ -370,13 +379,16 @@ pub const MIN_OUTPUT_CAP: u32 = 4_096;
 /// - `num_ctx == None` (no context budget known — the non-local-unpinned
 ///   cloud/local case) → the documented fallback
 ///   ([`crate::model::DEFAULT_MAX_TOKENS`], source `Fallback`).
-/// - `Some(nc)` → `nc` minus the previous turn's prompt tokens (0 when
-///   none) minus [`OUTPUT_TOKEN_MARGIN`], floored at [`MIN_OUTPUT_CAP`],
-///   source `Derived`.
+/// - `Some(nc)` with raw value `nc - prompt - `[`OUTPUT_TOKEN_MARGIN`]
+///   (prompt 0 when none), floored at [`MIN_OUTPUT_CAP`]:
+///   - raw `<=` [`MAX_DERIVED_OUTPUT_CAP`] → raw, source `Derived`;
+///   - raw `>` [`MAX_DERIVED_OUTPUT_CAP`] → [`MAX_DERIVED_OUTPUT_CAP`],
+///     source `Clamped`.
 ///
-/// Ollama's own ceiling is therefore never the binding constraint before
-/// the context window is — and the context window is what the pre-flight
-/// guard (see [`estimate_prompt_tokens`]) refuses, unchanged.
+/// A per-iteration `max_tokens` of exactly 131072 on an Ollama run means the
+/// clamp was active; the pre-clamp value is `num_ctx - prompt_tokens - 16384`.
+/// The context window itself is still what the pre-flight guard (see
+/// [`estimate_prompt_tokens`]) refuses, unchanged.
 #[must_use]
 pub fn derive_max_tokens(
     num_ctx: Option<u32>,
@@ -387,23 +399,34 @@ pub fn derive_max_tokens(
             max_tokens: crate::model::DEFAULT_MAX_TOKENS,
             source: crate::model::MaxTokensSource::Fallback,
         },
-        Some(nc) => crate::model::OutputCapResolution {
-            max_tokens: nc
+        Some(nc) => {
+            let raw = nc
                 .saturating_sub(
                     prompt_tokens
                         .unwrap_or(0)
                         .saturating_add(OUTPUT_TOKEN_MARGIN),
                 )
-                .max(MIN_OUTPUT_CAP),
-            source: crate::model::MaxTokensSource::Derived,
-        },
+                .max(MIN_OUTPUT_CAP);
+            if raw > MAX_DERIVED_OUTPUT_CAP {
+                crate::model::OutputCapResolution {
+                    max_tokens: MAX_DERIVED_OUTPUT_CAP,
+                    source: crate::model::MaxTokensSource::Clamped,
+                }
+            } else {
+                crate::model::OutputCapResolution {
+                    max_tokens: raw,
+                    source: crate::model::MaxTokensSource::Derived,
+                }
+            }
+        }
     }
 }
 
 #[async_trait]
 impl ModelBackend for OllamaBackend {
-    /// Derived from the pinned `num_ctx` (see [`derive_max_tokens`]) — the
-    /// per-iteration prompt approximation is supplied by the loop.
+    /// Derived from the pinned `num_ctx` (see [`derive_max_tokens`]) and
+    /// clamped at [`MAX_DERIVED_OUTPUT_CAP`] — the per-iteration prompt
+    /// approximation is supplied by the loop.
     fn output_cap(&self, prompt_tokens: Option<u32>) -> crate::model::OutputCapResolution {
         derive_max_tokens(self.num_ctx, prompt_tokens)
     }
@@ -1423,9 +1446,9 @@ fn map_error_status(status: StatusCode, body_text: &str) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::{
-        KeepAlive, MIN_OUTPUT_CAP, OUTPUT_TOKEN_MARGIN, OllamaBackend, ThinkLevel,
-        build_request_body, classify_transport_error, derive_max_tokens, extract_error_message,
-        map_stop_reason, ollama_usage_inconsistency_warning,
+        KeepAlive, MAX_DERIVED_OUTPUT_CAP, MIN_OUTPUT_CAP, OUTPUT_TOKEN_MARGIN, OllamaBackend,
+        ThinkLevel, build_request_body, classify_transport_error, derive_max_tokens,
+        extract_error_message, map_stop_reason, ollama_usage_inconsistency_warning,
     };
     use crate::model::{
         BackendError, ContentBlock, DEFAULT_MAX_TOKENS, MaxTokensSource, Message, ModelBackend,
@@ -1452,12 +1475,41 @@ mod tests {
             }
         );
         // The PhotoQueue death prompt (46,004 tokens) against the glm pin
-        // (1,048,576) — the run design 08 records as killed by the old
-        // constant, now with ~986K of output headroom.
+        // (1,048,576): raw 986_188 is clamped to 131_072.
         assert_eq!(
             derive_max_tokens(Some(1_048_576), Some(46_004)),
             OutputCapResolution {
-                max_tokens: 986_188,
+                max_tokens: 131_072,
+                source: MaxTokensSource::Clamped,
+            }
+        );
+        assert_eq!(
+            derive_max_tokens(Some(1_048_576), None),
+            OutputCapResolution {
+                max_tokens: 131_072,
+                source: MaxTokensSource::Clamped,
+            }
+        );
+        // Boundary: raw exactly at the ceiling stays Derived.
+        assert_eq!(
+            derive_max_tokens(Some(131_072 + 16_384), None),
+            OutputCapResolution {
+                max_tokens: 131_072,
+                source: MaxTokensSource::Derived,
+            }
+        );
+        assert_eq!(
+            derive_max_tokens(Some(131_072 + 16_384 + 1), None),
+            OutputCapResolution {
+                max_tokens: 131_072,
+                source: MaxTokensSource::Clamped,
+            }
+        );
+        // Late turn: the clamp no longer binds.
+        assert_eq!(
+            derive_max_tokens(Some(1_048_576), Some(950_000)),
+            OutputCapResolution {
+                max_tokens: 82_192,
                 source: MaxTokensSource::Derived,
             }
         );
@@ -1481,6 +1533,7 @@ mod tests {
         // The margin and floor are the pinned constants, not magic numbers.
         assert_eq!(OUTPUT_TOKEN_MARGIN, 16_384);
         assert_eq!(MIN_OUTPUT_CAP, 4_096);
+        assert_eq!(MAX_DERIVED_OUTPUT_CAP, 131_072);
     }
 
     /// The backend delegates to [`derive_max_tokens`] over its pinned
@@ -1495,6 +1548,15 @@ mod tests {
             OutputCapResolution {
                 max_tokens: 16_384,
                 source: MaxTokensSource::Derived,
+            }
+        );
+        assert_eq!(
+            OllamaBackend::new("m", "http://localhost:11434")
+                .with_num_ctx(1_048_576)
+                .output_cap(None),
+            OutputCapResolution {
+                max_tokens: 131_072,
+                source: MaxTokensSource::Clamped,
             }
         );
         // Unpinned → fallback through the backend too.

@@ -53,6 +53,7 @@ FORWARDED_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "OLLAMA_API_KEY",
         "OLLAMA_NUM_CTX",
         "OLLAMA_THINK",
+        "TALOS_MAX_TOKENS",
     ),
     "anthropic": ("TALOS_BACKEND", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"),
 }

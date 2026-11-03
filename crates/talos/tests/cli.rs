@@ -160,6 +160,7 @@ async fn backend_error_via_refused_port_writes_store_record() {
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         // The talos dispatch lanes export these into the talos process env
         // (inherited through cargo nextest) — scrub them so the recorded
         // `backend_settings` below is deterministic on every lane.
@@ -318,6 +319,7 @@ async fn transcript_flag_writes_pinned_seven_lines_on_backend_error() {
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         // Isolate the implicit prune pass from the real state root — see the
@@ -473,6 +475,7 @@ async fn no_transcript_flag_writes_no_jsonl_and_is_silent() {
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -545,6 +548,7 @@ async fn bare_transcript_flag_defaults_into_state_dir() {
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -638,6 +642,7 @@ async fn explicit_transcript_path_is_not_redirected_to_state_dir() {
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", &state_home)
         .env("HOME", dir.path())
@@ -700,6 +705,22 @@ fn run_start_line(
     compact_threshold_pct_arg: Option<&str>,
     wall_clock_secs_arg: Option<&str>,
 ) -> serde_json::Value {
+    run_start_line_env(
+        max_tokens_arg,
+        compact_threshold_pct_arg,
+        wall_clock_secs_arg,
+        &[],
+    )
+}
+
+/// [`run_start_line`] with extra env vars applied last (they override the
+/// fixture's defaults, e.g. `OLLAMA_NUM_CTX`).
+fn run_start_line_env(
+    max_tokens_arg: Option<&str>,
+    compact_threshold_pct_arg: Option<&str>,
+    wall_clock_secs_arg: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> serde_json::Value {
     let dir = tempfile::tempdir().expect("create temp dir");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -734,8 +755,7 @@ fn run_start_line(
     if let Some(value) = wall_clock_secs_arg {
         cmd.arg("--wall-clock-secs").arg(value);
     }
-    let mut child = cmd
-        .env("TALOS_BACKEND", "ollama")
+    cmd.env("TALOS_BACKEND", "ollama")
         .env("OLLAMA_MODEL", "x")
         // Port 1 on loopback is reserved; connections are always refused —
         // the run terminates via the refused-port BackendError path, which
@@ -745,13 +765,18 @@ fn run_start_line(
         // `backend_error_via_refused_port_writes_store_record`).
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
         .env("HOME", dir.path())
         .env_remove("TALOS_STATE_RETENTION_DAYS")
         .env_remove("TALOS_COMPACT_THRESHOLD_PCT")
-        .env_remove("TALOS_WALL_CLOCK_SECS")
+        .env_remove("TALOS_WALL_CLOCK_SECS");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -807,6 +832,79 @@ async fn run_start_resolves_max_tokens_from_backend_when_unset() {
         run_start["backend_settings"]["max_tokens_source"], "derived",
         "backend_settings must carry the same provenance (one source)"
     );
+}
+
+/// `OLLAMA_NUM_CTX=1048576`, no flag: the derived cap is clamped.
+#[tokio::test(flavor = "current_thread")]
+async fn run_start_clamps_derived_max_tokens_at_1m_ctx() {
+    let run_start = run_start_line_env(None, None, None, &[("OLLAMA_NUM_CTX", "1048576")]);
+    assert_eq!(run_start["config"]["max_tokens"], 131_072);
+    assert_eq!(run_start["config"]["max_tokens_source"], "clamped");
+    assert_eq!(run_start["backend_settings"]["max_tokens"], 131_072);
+    assert_eq!(
+        run_start["backend_settings"]["max_tokens_source"],
+        "clamped"
+    );
+}
+
+/// `TALOS_MAX_TOKENS=4096`, no flag: equivalent to the flag.
+#[tokio::test(flavor = "current_thread")]
+async fn run_start_carries_env_max_tokens_as_explicit() {
+    let run_start = run_start_line_env(None, None, None, &[("TALOS_MAX_TOKENS", "4096")]);
+    assert_eq!(run_start["config"]["max_tokens"], 4096);
+    assert_eq!(run_start["config"]["max_tokens_source"], "explicit");
+    assert_eq!(run_start["backend_settings"]["max_tokens"], 4096);
+    assert_eq!(
+        run_start["backend_settings"]["max_tokens_source"],
+        "explicit"
+    );
+}
+
+/// An invalid `TALOS_MAX_TOKENS` fails closed: exit 1, stderr names the var.
+#[test]
+fn invalid_talos_max_tokens_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut child = Command::new(TALOS_BIN)
+        .args([
+            "run",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--run-store",
+            dir.path().join("run.sqlite").to_str().unwrap(),
+            "--offload-dir",
+            dir.path().join("offload").to_str().unwrap(),
+            "--task-id",
+            "cli-test-bad-max-tokens",
+            "--attempt",
+            "1",
+            "--state-retention-days",
+            "0",
+        ])
+        .env("TALOS_BACKEND", "ollama")
+        .env("OLLAMA_MODEL", "x")
+        .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+        .env("OLLAMA_NUM_CTX", "32768")
+        .env("TALOS_MAX_TOKENS", "abc")
+        .env_remove("TALOS_BEDROCK")
+        .env("XDG_STATE_HOME", dir.path().join("state-home"))
+        .env("HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn talos");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(valid_spec_json().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("TALOS_MAX_TOKENS"), "{stderr}");
 }
 
 /// `--max-tokens 4096`: the `run_start` event carries the flagged value.
@@ -934,6 +1032,7 @@ async fn wall_clock_secs_env_beats_default_and_flag_beats_env() {
             .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
             .env("OLLAMA_NUM_CTX", "32768")
             .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+            .env_remove("TALOS_MAX_TOKENS")
             .env_remove("OLLAMA_THINK")
             .env_remove("TALOS_BEDROCK")
             .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1032,6 +1131,7 @@ async fn compact_threshold_pct_env_beats_default_and_flag_beats_env() {
             .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
             .env("OLLAMA_NUM_CTX", "32768")
             .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+            .env_remove("TALOS_MAX_TOKENS")
             .env_remove("OLLAMA_THINK")
             .env_remove("TALOS_BEDROCK")
             .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1126,6 +1226,7 @@ async fn non_numeric_compact_threshold_pct_env_exits_1_with_json_error() {
     .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
     .env("OLLAMA_NUM_CTX", "32768")
     .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+    .env_remove("TALOS_MAX_TOKENS")
     .env_remove("OLLAMA_THINK")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1306,6 +1407,7 @@ fn valid_spec_via_file_input_backend_error_via_refused_port() {
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         // Isolate the implicit prune pass from the real state root — see the
         // comment in `backend_error_via_refused_port_writes_store_record`.
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -1631,6 +1733,7 @@ fn ralph_refused_ollama_exhausts_max_iterations_exit_20() {
         // backend construction (which would exit 1 before any artifacts).
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         // `ralph` self-touches its own `talos-ralph` state dir (AC-19); point
         // it at an isolated state root rather than the real
         // `$HOME/.local/state/talos`.
@@ -1798,6 +1901,7 @@ fn spawn_prune_run(
     .env_remove("OLLAMA_THINK")
     .env("OLLAMA_NUM_CTX", "32768")
     .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+    .env_remove("TALOS_MAX_TOKENS")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", &fx.state_home)
     .env("HOME", &fx.home)
@@ -2318,6 +2422,7 @@ async fn answer_mode_end_to_end_wires_the_read_only_run() {
         .env_remove("OLLAMA_THINK")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
         .env("HOME", dir.path())
@@ -2458,6 +2563,7 @@ fn run_instruction(
     .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
     .env("OLLAMA_NUM_CTX", "32768")
     .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+    .env_remove("TALOS_MAX_TOKENS")
     .env_remove("OLLAMA_THINK")
     .env_remove("TALOS_BEDROCK")
     .env("XDG_STATE_HOME", dir.join("state-home"))
@@ -2792,6 +2898,7 @@ fn run_talos_mcp(extra: &[&str], token: Option<&str>, answer: bool) -> McpRun {
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))
@@ -3189,6 +3296,7 @@ fn memory_run(flags: &[&str], kb_url: &str, kb_project_file: Option<&str>) -> Me
         .env("OLLAMA_BASE_URL", "http://127.0.0.1:1")
         .env("OLLAMA_NUM_CTX", "32768")
         .env_remove("TALOS_OLLAMA_KEEP_ALIVE")
+        .env_remove("TALOS_MAX_TOKENS")
         .env_remove("OLLAMA_THINK")
         .env_remove("TALOS_BEDROCK")
         .env("XDG_STATE_HOME", dir.path().join("state-home"))

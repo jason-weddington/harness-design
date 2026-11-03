@@ -575,14 +575,17 @@ pub const DEFAULT_MAX_TOKENS: u32 = 32768;
 /// `max_tokens` and `source.as_str()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxTokensSource {
-    /// An operator override (`--max-tokens` / [`crate::engine::RunConfig::with_max_tokens`])
+    /// An operator override (`--max-tokens` / `TALOS_MAX_TOKENS` / [`crate::engine::RunConfig::with_max_tokens`])
     /// — used verbatim; the backend accessor is never consulted.
     Explicit,
     /// A published per-model provider limit (the Anthropic/Bedrock tables).
     Table,
     /// Derived from the context budget (Ollama: `num_ctx` minus the
-    /// previous turn's prompt minus the output margin).
+    /// previous turn's prompt minus the output margin), at or below
+    /// `MAX_DERIVED_OUTPUT_CAP`.
     Derived,
+    /// Derived from the context budget, then limited to `MAX_DERIVED_OUTPUT_CAP`.
+    Clamped,
     /// Nothing backend-specific was known — [`DEFAULT_MAX_TOKENS`].
     Fallback,
 }
@@ -590,13 +593,14 @@ pub enum MaxTokensSource {
 impl MaxTokensSource {
     /// The stable string form used on the transcript wire and in run
     /// records: exactly `"explicit"` / `"table"` / `"derived"` /
-    /// `"fallback"`.
+    /// `"clamped"` / `"fallback"`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Explicit => "explicit",
             Self::Table => "table",
             Self::Derived => "derived",
+            Self::Clamped => "clamped",
             Self::Fallback => "fallback",
         }
     }
@@ -1271,6 +1275,7 @@ mod tests {
         assert_eq!(MaxTokensSource::Explicit.as_str(), "explicit");
         assert_eq!(MaxTokensSource::Table.as_str(), "table");
         assert_eq!(MaxTokensSource::Derived.as_str(), "derived");
+        assert_eq!(MaxTokensSource::Clamped.as_str(), "clamped");
         assert_eq!(MaxTokensSource::Fallback.as_str(), "fallback");
     }
 }
