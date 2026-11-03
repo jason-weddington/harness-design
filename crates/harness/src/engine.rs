@@ -70,8 +70,10 @@
 //!   it `false` (the default) the schema is byte-identical to build mode's.
 //! - [`LoopOutcome::into_disposition`] — converts a terminal outcome to a
 //!   [`crate::run_record::Disposition`] for storage.
-//! - [`COMPACT_THRESHOLD_PCT`] / [`COMPACT_RETENTION_ASSISTANT_MSGS`] /
+//! - [`COMPACT_THRESHOLD_PCT`] / [`COMPACT_OUTPUT_HEADROOM_TOKENS`] /
+//!   [`COMPACT_RETENTION_ASSISTANT_MSGS`] /
 //!   [`COMPACT_REASONING_TAIL_CHARS`] / [`should_compact`] /
+//!   [`resolve_compact_trigger`] /
 //!   [`compact_history`] — in-run context compaction, Ollama-only by
 //!   construction: the trigger is gated on [`model::ModelBackend::context_limit`],
 //!   which only the Ollama backend overrides (design 08).
@@ -3066,9 +3068,63 @@ fn render_run_end_stats(stats: &RunStats, memory_mode: MemoryMode) -> Value {
 /// entirely and lower values force it early (replaying the predicate over
 /// all 54 eligible fleet transcripts, 3,061 turn transitions, the highest
 /// window fill ever observed is 80.1%, so at this default the trigger has
-/// never been reachable on real work). The pinned-90 regression test and the
+/// never been reachable on real work — on the 262,144 and 1,048,576
+/// windows; a window below 204,800 also has the headroom leg, see
+/// [`COMPACT_OUTPUT_HEADROOM_TOKENS`]). The pinned-90 regression test and the
 /// design record both cite this constant — do not delete it.
 pub const COMPACT_THRESHOLD_PCT: u64 = 90;
+
+/// The minimum output headroom a pass may be left with on a DERIVED cap.
+///
+/// (a) It is the floor on the cap a pass may be left with: when the cap the
+/// next turn would get (a `Derived`/`Clamped` resolution) falls below it,
+/// the top-of-pass trigger fires with [`CompactTrigger::Headroom`].
+///
+/// (b) The headroom boundary is
+/// `limit - OUTPUT_TOKEN_MARGIN - COMPACT_OUTPUT_HEADROOM_TOKENS`, which for
+/// a window with `limit > OUTPUT_TOKEN_MARGIN + COMPACT_OUTPUT_HEADROOM_TOKENS`
+/// is the largest raw prompt that does NOT trigger the rule (the cap falls
+/// strictly below the headroom at exactly one token more, since
+/// `MIN_OUTPUT_CAP` `4_096` stays below `16_384`).
+///
+/// (c) Why `16_384`: it is 4x `MIN_OUTPUT_CAP` (`ollama.rs`), so the cap can
+/// fall strictly below the headroom — without that the rule is unreachable —
+/// and exactly equal to `OUTPUT_TOKEN_MARGIN` (`ollama.rs`), so the trigger
+/// boundary and the cap derivation are one token unit and the boundary reads
+/// `limit - 2 * OUTPUT_TOKEN_MARGIN`. It is a judgement call, not a
+/// measurement, and whether it suffices for `think=high` turns is unmeasured.
+///
+/// (d) The small-window guard: when
+/// `limit <= OUTPUT_TOKEN_MARGIN + COMPACT_OUTPUT_HEADROOM_TOKENS` the cap
+/// with an EMPTY prompt is already at or below the headroom, so no history
+/// edit can raise it there — the rule is switched OFF rather than firing on
+/// every pass from iteration 2, which is the unconditional standing policy
+/// design 08 rejects by name.
+pub const COMPACT_OUTPUT_HEADROOM_TOKENS: u32 = 16_384;
+
+/// Which rule fired a compaction; the wire spelling is [`Self::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactTrigger {
+    /// The top-of-pass percentage predicate ([`should_compact`]).
+    Threshold,
+    /// The top-of-pass derived-cap rule ([`COMPACT_OUTPUT_HEADROOM_TOKENS`]).
+    Headroom,
+    /// The `BackendError::ContextLengthExceeded` interception.
+    ContextLengthExceeded,
+}
+
+impl CompactTrigger {
+    /// The stable wire string: `"threshold"` / `"headroom"` /
+    /// `"context_length_exceeded"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Threshold => "threshold",
+            Self::Headroom => "headroom",
+            Self::ContextLengthExceeded => "context_length_exceeded",
+        }
+    }
+}
 
 /// Tier-1 retention window, in ASSISTANT MESSAGES: reasoning blocks in
 /// Assistant messages older than the most recent
@@ -3124,7 +3180,9 @@ const COMPACT_STUB_PREFIX: &str = "[compacted at iteration ";
 /// and simply never reachable, because the raw prompt cannot exceed the
 /// whole window. Varying THIS knob at a fixed window — and never shrinking
 /// `OLLAMA_NUM_CTX` — is the only clean way to force, disable, or A/B the
-/// trigger: the window also moves the derived per-turn output cap
+/// trigger (with one qualifier: on a window where the headroom leg is live
+/// the effective trigger is `min(pct, headroom)`, so pct values above the
+/// headroom fill are the same arm — see [`resolve_compact_trigger`]): the window also moves the derived per-turn output cap
 /// (`limit - prompt - OUTPUT_TOKEN_MARGIN`, clamped at `MAX_DERIVED_OUTPUT_CAP`,
 /// see `ollama::derive_max_tokens`),
 /// so shrinking the window confounds the trigger with the cap and the
@@ -3149,6 +3207,48 @@ const COMPACT_STUB_PREFIX: &str = "[compacted at iteration ";
 #[must_use]
 pub fn should_compact(limit: u32, raw_prompt_tokens: u64, threshold_pct: u64) -> bool {
     threshold_pct != 0 && raw_prompt_tokens * 100 >= u64::from(limit) * threshold_pct
+}
+
+/// Resolve which top-of-pass rule (if any) fires compaction this pass.
+///
+/// Ordered: (1) `threshold_pct == 0` disables everything; (2) the percentage
+/// leg ([`should_compact`]) wins whenever it fires, so the recorded trigger
+/// stays `"threshold"`; (3) the headroom leg fires when the cap the next
+/// turn would get (`next_turn_cap`) is a derived one below
+/// [`COMPACT_OUTPUT_HEADROOM_TOKENS`] AND the window is large enough that
+/// compaction can raise it; (4) otherwise `None`.
+///
+/// The `Clamped` leg is defensive and unreachable from the one deriving
+/// backend — `derive_max_tokens` returns `Clamped` only with
+/// `max_tokens == MAX_DERIVED_OUTPUT_CAP == 131_072`, always above `16_384` —
+/// and is kept because the source discriminator is the contract. The guard
+/// arithmetic: `limit <= OUTPUT_TOKEN_MARGIN + COMPACT_OUTPUT_HEADROOM_TOKENS`
+/// implies `derive_max_tokens(limit, 0) <= COMPACT_OUTPUT_HEADROOM_TOKENS`,
+/// so no compaction can make the headroom leg satisfiable there.
+#[must_use]
+pub fn resolve_compact_trigger(
+    limit: u32,
+    raw_prompt_tokens: u64,
+    threshold_pct: u64,
+    next_turn_cap: crate::model::OutputCapResolution,
+) -> Option<CompactTrigger> {
+    if threshold_pct == 0 {
+        return None;
+    }
+    if should_compact(limit, raw_prompt_tokens, threshold_pct) {
+        return Some(CompactTrigger::Threshold);
+    }
+    if matches!(
+        next_turn_cap.source,
+        model::MaxTokensSource::Derived | model::MaxTokensSource::Clamped
+    ) && next_turn_cap.max_tokens < COMPACT_OUTPUT_HEADROOM_TOKENS
+        && u64::from(limit)
+            > u64::from(crate::ollama::OUTPUT_TOKEN_MARGIN)
+                + u64::from(COMPACT_OUTPUT_HEADROOM_TOKENS)
+    {
+        return Some(CompactTrigger::Headroom);
+    }
+    None
 }
 
 /// One tier-2 elision — the reversible half of a compaction. The elided
@@ -4349,7 +4449,7 @@ async fn run_loop_body(
     // size; on iteration 1 (`last_prompt_tokens == None`) it is identical to
     // this value by construction, so the recorded cap is the cap the first
     // request actually sent.
-    let turn1_cap_resolution = match config.max_tokens {
+    let opening_cap_resolution = match config.max_tokens {
         Some(max_tokens) => model::OutputCapResolution {
             max_tokens,
             source: model::MaxTokensSource::Explicit,
@@ -4473,8 +4573,8 @@ async fn run_loop_body(
                 "messages": serde_json::to_value(&messages).unwrap_or(Value::Null),
                 "config": {
                     "max_iterations": config.max_iterations,
-                    "max_tokens": turn1_cap_resolution.max_tokens,
-                    "max_tokens_source": turn1_cap_resolution.source.as_str(),
+                    "max_tokens": opening_cap_resolution.max_tokens,
+                    "max_tokens_source": opening_cap_resolution.source.as_str(),
                     "mode": if answer_mode { "answer" } else { "build" },
                     "change_observer": config.change_observer.label(),
                     "checks": config.checks.as_ref().map(ChecksRunner::command_display),
@@ -4637,10 +4737,14 @@ async fn run_loop_body(
         // consulted), else the backend's resolution against the previous
         // turn's prompt size. Built INSIDE the loop because the derived cap
         // moves with the context budget as the run grows.
-        let turn_cap = match config.max_tokens {
-            Some(max_tokens) => max_tokens,
-            None => backend.output_cap(last_prompt_tokens).max_tokens,
+        let turn_cap_resolution = match config.max_tokens {
+            Some(max_tokens) => model::OutputCapResolution {
+                max_tokens,
+                source: model::MaxTokensSource::Explicit,
+            },
+            None => backend.output_cap(last_prompt_tokens),
         };
+        let turn_cap = turn_cap_resolution.max_tokens;
 
         // ---- in-run compaction (design 08): top-of-pass trigger ----
         // Runs BEFORE the `TurnRequest` build (a `TurnRequest` is
@@ -4656,18 +4760,31 @@ async fn run_loop_body(
         // value). The gate is then the backend advertising a limit as a
         // number — true only of Ollama, so Anthropic and Bedrock are
         // excluded by construction — plus a completed turn to have
-        // measured a raw prompt from. The trigger is the raw prompt
-        // against the window alone; `turn_cap` is deliberately NOT added
-        // as a reserve (see `should_compact` — the derived cap is
-        // `limit - prompt - margin`, clamped at MAX_DERIVED_OUTPUT_CAP, so adding it back cancels the
-        // prompt and makes the trigger unconditionally true).
+        // measured a raw prompt from. The trigger is
+        // `min(percentage boundary, headroom boundary)` (see
+        // `resolve_compact_trigger`); a `turn_cap` reserve is still NOT
+        // added to the prompt (see `should_compact` — the derived cap is
+        // `limit - prompt - margin`, clamped at MAX_DERIVED_OUTPUT_CAP, so
+        // adding it back cancels the prompt and makes the trigger
+        // unconditionally true). Its MAGNITUDE decides the headroom leg;
+        // nothing is summed.
         // A tier-0 outcome (nothing changed) is SILENT: no event, no
         // counter — the walk was cheap and the history is byte-identical.
         let mut compacted_this_pass = false;
-        if config.compact_threshold_pct != 0
-            && let (Some(limit), Some(raw_prompt_tokens)) =
-                (backend.context_limit(), last_raw_prompt_tokens)
-            && should_compact(limit, raw_prompt_tokens, config.compact_threshold_pct)
+        let limit_and_raw = if config.compact_threshold_pct == 0 {
+            None
+        } else {
+            backend.context_limit().zip(last_raw_prompt_tokens)
+        };
+        let compact_trigger = limit_and_raw.and_then(|(limit, raw_prompt_tokens)| {
+            resolve_compact_trigger(
+                limit,
+                raw_prompt_tokens,
+                config.compact_threshold_pct,
+                turn_cap_resolution,
+            )
+        });
+        if let (Some((limit, raw_prompt_tokens)), Some(trigger)) = (limit_and_raw, compact_trigger)
         {
             compacted_this_pass = true;
             let outcome = compact_history(
@@ -4685,7 +4802,7 @@ async fn run_loop_body(
                     &mut compaction,
                     writer,
                     stats.iterations + 1,
-                    "threshold",
+                    trigger.as_str(),
                     limit,
                     raw_prompt_tokens,
                     turn_cap,
@@ -4710,6 +4827,10 @@ async fn run_loop_body(
                     // additive on the v1 wire so the per-turn cap is auditable
                     // on the derived lane, where it moves turn to turn.
                     "max_tokens": turn_cap,
+                    // The rule that fired (or was resolved for) this pass's
+                    // compaction walk; null when disabled / no limit / no
+                    // measured prompt. Emitted even for tier-0 walks.
+                    "compact_trigger": compact_trigger.map(CompactTrigger::as_str),
                 }),
             );
         }
@@ -4809,7 +4930,7 @@ async fn run_loop_body(
                                 &mut compaction,
                                 writer,
                                 stats.iterations,
-                                "context_length_exceeded",
+                                CompactTrigger::ContextLengthExceeded.as_str(),
                                 limit,
                                 last_raw_prompt_tokens.unwrap_or(0),
                                 turn_cap,
@@ -6467,22 +6588,24 @@ fn retry_delay(base: Duration, attempt: u32) -> Duration {
 mod tests {
     use super::{
         ANSWER_SCHEMA_ERRORS_CAP, ANSWER_SCHEMA_ERRORS_MAX_LINES, AnswerSchema,
-        COMPACT_REASONING_TAIL_CHARS, COMPACT_RETENTION_ASSISTANT_MSGS, COMPACT_THRESHOLD_PCT,
-        FINISH_TOOL_NAME, FinishClaim, FinishRejection, FinishTool, LoopOutcome, Persistence,
-        ResumeError, ResumeMode, RunConfig, RunResult, RunStats, answer_schema_rejection_content,
+        COMPACT_OUTPUT_HEADROOM_TOKENS, COMPACT_REASONING_TAIL_CHARS,
+        COMPACT_RETENTION_ASSISTANT_MSGS, COMPACT_THRESHOLD_PCT, CompactTrigger, FINISH_TOOL_NAME,
+        FinishClaim, FinishRejection, FinishTool, LoopOutcome, Persistence, ResumeError,
+        ResumeMode, RunConfig, RunResult, RunStats, answer_schema_rejection_content,
         answer_schema_streak_resets, bound_raw_answer_payload, budget_consumed_now,
         coerce_stringified_result, compact_history, emit_run_end, inert_precondition_warning,
         invalid_disposition_rejection_content, missing_reason_rejection_content,
         missing_result_rejection_content, modified_workspace_rejection_content,
         next_answer_schema_streak, no_change_rejection_content, rejection_content,
-        render_tool_result, resume, retry_delay, run, run_id, run_persisted, should_compact,
-        token_budget_breached,
+        render_tool_result, resolve_compact_trigger, resume, retry_delay, run, run_id,
+        run_persisted, should_compact, token_budget_breached,
     };
     use super::{finish_correction, handle_finish_call};
     use crate::exec::{
         ChangeEvidence, ChangeObserver, CheckCommand, CheckReport, ChecksRunner, TreeObservation,
     };
     use crate::memory::CorrectionTrigger;
+    use crate::model::ModelBackend;
     use crate::model::{
         AssistantTurn, BackendError, ContentBlock, MaxTokensSource, Message, OutputCapResolution,
         StopReason, TerminalKind, ToolCallRequest, TransientKind, Usage, UserBlock,
@@ -19117,12 +19240,17 @@ mod tests {
     /// out of the 10-message window, and over the 90% trigger for a
     /// 100_000-token mocked limit.
     fn eleven_hot_echo_turns() -> Vec<AssistantTurn> {
+        eleven_hot_echo_turns_at(95_000)
+    }
+
+    /// [`eleven_hot_echo_turns`] with the raw prompt as a parameter.
+    fn eleven_hot_echo_turns_at(raw: u32) -> Vec<AssistantTurn> {
         (0..11)
             .map(|i| {
                 echo_turn_usage(
                     &format!("c{i}"),
                     serde_json::json!({ "i": i }),
-                    hot_usage(95_000, 1, 0),
+                    hot_usage(raw, 1, 0),
                 )
             })
             .collect()
@@ -19450,6 +19578,397 @@ mod tests {
             LoopOutcome::BackendError(BackendError::ContextLengthExceeded) => {}
             other => panic!("expected BackendError(ContextLengthExceeded), got {other:?}"),
         }
+    }
+
+    // ---- headroom leg (derived-cap floor) -------------------------------
+
+    fn derived(limit: u32, raw: u64) -> OutputCapResolution {
+        crate::ollama::derive_max_tokens(Some(limit), Some(u32::try_from(raw).expect("raw fits")))
+    }
+
+    fn trigger_at(limit: u32, raw: u64, pct: u64) -> Option<CompactTrigger> {
+        resolve_compact_trigger(limit, raw, pct, derived(limit, raw))
+    }
+
+    #[test]
+    fn compact_output_headroom_tokens_is_pinned() {
+        assert_eq!(COMPACT_OUTPUT_HEADROOM_TOKENS, 16_384);
+        assert_eq!(crate::ollama::MIN_OUTPUT_CAP, 4_096);
+        assert_eq!(crate::ollama::OUTPUT_TOKEN_MARGIN, 16_384);
+    }
+
+    #[test]
+    fn compact_trigger_as_str_is_pinned() {
+        assert_eq!(CompactTrigger::Threshold.as_str(), "threshold");
+        assert_eq!(CompactTrigger::Headroom.as_str(), "headroom");
+        assert_eq!(
+            CompactTrigger::ContextLengthExceeded.as_str(),
+            "context_length_exceeded"
+        );
+    }
+
+    #[test]
+    fn resolve_compact_trigger_boundaries_at_pinned_windows() {
+        use CompactTrigger::{Headroom, Threshold};
+        let rows: &[(u32, u64, Option<CompactTrigger>)] = &[
+            (131_072, 0, None),
+            (131_072, 98_304, None),
+            (131_072, 98_305, Some(Headroom)),
+            (131_072, 110_592, Some(Headroom)),
+            (131_072, 117_964, Some(Headroom)),
+            (131_072, 117_965, Some(Threshold)),
+            (131_072, 131_072, Some(Threshold)),
+            (262_144, 0, None),
+            (262_144, 210_023, None),
+            (262_144, 229_376, None),
+            (262_144, 229_377, Some(Headroom)),
+            (262_144, 235_929, Some(Headroom)),
+            (262_144, 235_930, Some(Threshold)),
+            (262_144, 262_144, Some(Threshold)),
+            (1_048_576, 0, None),
+            (1_048_576, 901_120, None),
+            (1_048_576, 943_718, None),
+            (1_048_576, 943_719, Some(Threshold)),
+            (1_048_576, 1_015_808, Some(Threshold)),
+            (1_048_576, 1_015_809, Some(Threshold)),
+            (1_048_576, 1_048_575, Some(Threshold)),
+        ];
+        for &(limit, raw, want) in rows {
+            assert_eq!(trigger_at(limit, raw, 90), want, "limit {limit} raw {raw}");
+        }
+        assert_eq!(derived(131_072, 0).max_tokens, 114_688);
+        assert_eq!(derived(131_072, 98_304).max_tokens, 16_384);
+        assert_eq!(derived(131_072, 98_305).max_tokens, 16_383);
+        assert_eq!(derived(131_072, 110_592).max_tokens, 4_096);
+        assert_eq!(derived(262_144, 235_929).max_tokens, 9_831);
+        let wide = derived(1_048_576, 901_120);
+        assert_eq!(wide.max_tokens, 131_072);
+        // Exactly at the clamp ceiling: `raw > MAX` is false, so `Derived`.
+        assert_eq!(wide.source, MaxTokensSource::Derived);
+        assert_eq!(derived(1_048_576, 0).source, MaxTokensSource::Clamped);
+    }
+
+    #[test]
+    fn compact_trigger_source_gate_is_exhaustive() {
+        for (source, want) in [
+            (MaxTokensSource::Explicit, None),
+            (MaxTokensSource::Table, None),
+            (MaxTokensSource::Fallback, None),
+            (MaxTokensSource::Derived, Some(CompactTrigger::Headroom)),
+            (MaxTokensSource::Clamped, Some(CompactTrigger::Headroom)),
+        ] {
+            let cap = OutputCapResolution {
+                max_tokens: 8_192,
+                source,
+            };
+            assert_eq!(
+                resolve_compact_trigger(131_072, 98_305, 90, cap),
+                want,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headroom_boundary_precedes_the_derived_cap_floor() {
+        let margin = u64::from(crate::ollama::OUTPUT_TOKEN_MARGIN);
+        let floor_cap = u64::from(crate::ollama::MIN_OUTPUT_CAP);
+        let headroom = u64::from(COMPACT_OUTPUT_HEADROOM_TOKENS);
+        let f = |limit: u32| u64::from(limit) - margin - floor_cap;
+        let p = |limit: u32| {
+            let p = (u64::from(limit) * 90).div_ceil(100);
+            assert!(should_compact(limit, p, 90));
+            assert!(!should_compact(limit, p - 1, 90));
+            p
+        };
+        for limit in [131_072u32, 262_144, 1_048_576] {
+            assert!(u64::from(limit) - margin - headroom < f(limit));
+        }
+        assert_eq!((f(131_072), p(131_072)), (110_592, 117_965));
+        assert!(f(131_072) < p(131_072));
+        assert_eq!((f(204_799), p(204_799)), (184_319, 184_320));
+        assert!(f(204_799) < p(204_799));
+        assert_eq!((f(204_800), p(204_800)), (184_320, 184_320));
+        assert_eq!((f(204_801), p(204_801)), (184_321, 184_321));
+        assert!(f(262_144) > p(262_144));
+        assert_eq!((f(262_144), p(262_144)), (241_664, 235_930));
+        assert!(f(1_048_576) > p(1_048_576));
+        assert_eq!((f(1_048_576), p(1_048_576)), (1_028_096, 943_719));
+    }
+
+    #[test]
+    fn resolve_compact_trigger_small_window_guard() {
+        for limit in [32_768u32, 8_192] {
+            for raw in 0..=u64::from(limit) {
+                assert_ne!(
+                    trigger_at(limit, raw, 90),
+                    Some(CompactTrigger::Headroom),
+                    "limit {limit} raw {raw}"
+                );
+            }
+            for raw in [1, 1_000, 4_000] {
+                assert_eq!(trigger_at(limit, raw, 90), None);
+            }
+        }
+        assert_eq!(trigger_at(32_768, 29_491, 90), None);
+        assert_eq!(
+            trigger_at(32_768, 29_492, 90),
+            Some(CompactTrigger::Threshold)
+        );
+        assert_eq!(trigger_at(8_192, 7_372, 90), None);
+        assert_eq!(
+            trigger_at(8_192, 7_373, 90),
+            Some(CompactTrigger::Threshold)
+        );
+        // Live immediately above the guard.
+        assert_eq!(derived(40_960, 8_192).max_tokens, 16_384);
+        assert_eq!(trigger_at(40_960, 8_192, 90), None);
+        assert_eq!(derived(40_960, 8_193).max_tokens, 16_383);
+        assert_eq!(
+            trigger_at(40_960, 8_193, 90),
+            Some(CompactTrigger::Headroom)
+        );
+        // The cliff: smallest live window vs the unprotected 32,768 band.
+        assert_eq!(trigger_at(32_769, 1, 90), None);
+        assert_eq!(trigger_at(32_769, 2, 90), Some(CompactTrigger::Headroom));
+        assert_eq!(derived(32_768, 12_288).max_tokens, 4_096);
+        assert_eq!(trigger_at(32_768, 12_288, 90), None);
+        assert_eq!(trigger_at(32_768, 20_000, 90), None);
+    }
+
+    #[test]
+    fn pct_knob_cannot_raise_the_trigger_above_the_headroom_boundary() {
+        assert_eq!(
+            trigger_at(131_072, 98_305, 95),
+            Some(CompactTrigger::Headroom)
+        );
+        for raw in [0, 1, 98_305, 117_965, 131_072] {
+            assert_eq!(trigger_at(131_072, raw, 0), None, "raw {raw}");
+        }
+        for pct in [88, 90] {
+            assert_eq!(
+                trigger_at(262_144, 229_377, pct),
+                Some(CompactTrigger::Headroom)
+            );
+            assert_eq!(trigger_at(262_144, 229_376, pct), None);
+        }
+    }
+
+    fn headroom_script() -> Vec<AssistantTurn> {
+        let mut script = eleven_hot_echo_turns_at(100_000);
+        script.push(finish_call(
+            "cf",
+            serde_json::json!({ "disposition": "done", "summary": "ok" }),
+        ));
+        script
+    }
+
+    fn headroom_backend(script: Vec<AssistantTurn>) -> MockBackend {
+        MockBackend::from_turns(script)
+            .with_context_limit_override(131_072)
+            .with_output_cap_override(Box::new(|p| {
+                crate::ollama::derive_max_tokens(Some(131_072), p)
+            }))
+    }
+
+    #[tokio::test]
+    async fn compact_headroom_fires_before_the_derived_cap_hits_its_floor() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let backend = headroom_backend(headroom_script());
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("do the task", 20).with_transcript(path.clone(), "t");
+
+        let RunResult { outcome, stats } = run(&backend, &tools, &ctx, &config).await;
+        assert!(
+            matches!(outcome, LoopOutcome::Finished(Disposition::Done { .. })),
+            "expected Finished(Done); got {outcome:?}"
+        );
+        assert_eq!(stats.compactions, 1);
+        assert_eq!(stats.highest_compaction_tier, 2);
+        assert_eq!(stats.tool_results_elided, 1);
+        assert_eq!(stats.compaction_orphan_tool_results, 0);
+        assert_eq!(stats.compaction_tokens_reclaimed, 100_000);
+        let mut expected = vec![114_688];
+        expected.extend([14_688; 11]);
+        assert_eq!(backend.params_seen(), expected);
+        assert_eq!(backend.params_seen().len(), 12);
+        assert_eq!(backend.output_cap_calls(), 13);
+
+        let lines = read_transcript_lines(&path);
+        let at = lines
+            .iter()
+            .position(|l| l["event"] == "compaction")
+            .expect("one compaction event");
+        assert_eq!(at, 45);
+        assert_eq!(
+            lines.iter().filter(|l| l["event"] == "compaction").count(),
+            1
+        );
+        let c = &lines[at];
+        assert_eq!(c["iteration"], 12);
+        assert_eq!(c["trigger"], "headroom");
+        assert_eq!(c["limit"], 131_072);
+        assert_eq!(c["raw_prompt_tokens"], 100_000);
+        assert_eq!(c["prompt_tokens_before"], 100_000);
+        assert_eq!(c["threshold_pct"], 90);
+        assert_eq!(c["reserve"], 14_688);
+        assert_eq!(c["tier"], 2);
+        let elided = c["elided"].as_array().expect("elided");
+        assert_eq!(elided.len(), 1);
+        assert_eq!(elided[0]["call_id"], "c0");
+        assert_eq!(elided[0]["tool_name"], "echo");
+        assert_eq!(elided[0]["offload_path"], "<offload-stub>");
+        assert_eq!(lines[at + 1]["event"], "model_request");
+        assert_eq!(lines[at + 1]["iteration"], 12);
+
+        let requests: Vec<_> = lines
+            .iter()
+            .filter(|l| l["event"] == "model_request")
+            .collect();
+        assert_eq!(requests.len(), 12);
+        assert!(requests[0]["compact_trigger"].is_null());
+        for r in &requests[1..] {
+            assert_eq!(r["compact_trigger"], "headroom");
+        }
+
+        assert_eq!(count_stubs(&backend), 1);
+    }
+
+    fn count_stubs(backend: &MockBackend) -> usize {
+        backend
+            .last_messages()
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.iter().filter_map(|b| match b {
+                    UserBlock::ToolResult { content, .. } => Some(content.as_str()),
+                    UserBlock::Text(_) => None,
+                })),
+                Message::Assistant { .. } => None,
+            })
+            .flatten()
+            .filter(|c| c.starts_with(super::COMPACT_STUB_PREFIX))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn compact_headroom_zero_still_disables_everything() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let backend = headroom_backend(headroom_script());
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("do the task", 20)
+            .with_compact_threshold_pct(0)
+            .with_transcript(path.clone(), "t");
+
+        let RunResult { outcome, stats } = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(
+            outcome,
+            LoopOutcome::Finished(Disposition::Done { .. })
+        ));
+        assert_eq!(stats.compactions, 0);
+        assert_eq!(stats.highest_compaction_tier, 0);
+        assert_eq!(stats.tool_results_elided, 0);
+        assert_eq!(stats.compaction_tokens_reclaimed, 0);
+        let lines = read_transcript_lines(&path);
+        assert!(lines.iter().all(|l| l["event"] != "compaction"));
+        for l in lines.iter().filter(|l| l["event"] == "model_request") {
+            assert!(l["compact_trigger"].is_null());
+        }
+        assert_eq!(count_stubs(&backend), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_max_tokens_never_triggers_headroom_and_never_calls_the_accessor() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let backend = headroom_backend(headroom_script());
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("do the task", 20)
+            .with_max_tokens(4_096)
+            .with_transcript(path.clone(), "t");
+
+        let RunResult { stats, .. } = run(&backend, &tools, &ctx, &config).await;
+        assert_eq!(backend.output_cap_calls(), 0);
+        assert_eq!(stats.compactions, 0);
+        assert_eq!(stats.tool_results_elided, 0);
+        let lines = read_transcript_lines(&path);
+        assert!(lines.iter().all(|l| l["event"] != "compaction"));
+        for l in lines.iter().filter(|l| l["event"] == "model_request") {
+            assert!(l["compact_trigger"].is_null());
+        }
+        assert_eq!(backend.params_seen(), vec![4_096; 12]);
+    }
+
+    #[tokio::test]
+    async fn no_context_limit_means_no_headroom_compaction() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let mut script = eleven_hot_echo_turns_at(1_000_000);
+        script.push(finish_call(
+            "cf",
+            serde_json::json!({ "disposition": "done", "summary": "ok" }),
+        ));
+        let backend = MockBackend::from_turns(script).with_output_cap_override(Box::new(|_| {
+            OutputCapResolution {
+                max_tokens: 4_096,
+                source: MaxTokensSource::Derived,
+            }
+        }));
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("do the task", 20).with_transcript(path.clone(), "t");
+
+        let RunResult { stats, .. } = run(&backend, &tools, &ctx, &config).await;
+        assert_eq!(stats.compactions, 0);
+        let lines = read_transcript_lines(&path);
+        assert!(lines.iter().all(|l| l["event"] != "compaction"));
+        for l in lines.iter().filter(|l| l["event"] == "model_request") {
+            assert!(l["compact_trigger"].is_null());
+        }
+        assert_eq!(backend.params_seen().len(), 12);
+        assert_eq!(backend.params_seen(), vec![4_096; 12]);
+
+        assert_eq!(
+            crate::anthropic::AnthropicBackend::new("claude-sonnet-5", "k").context_limit(),
+            None
+        );
+        assert_eq!(
+            crate::bedrock::BedrockBackend::new("claude-sonnet-5-5")
+                .expect("mapped model")
+                .context_limit(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn context_length_exceeded_after_a_headroom_walk_is_terminal_without_a_second_walk() {
+        let backend = MockBackend::new(vec![
+            Ok(echo_turn_usage(
+                "c1",
+                serde_json::json!({"i":1}),
+                hot_usage(100_000, 1, 0),
+            )),
+            Err(BackendError::ContextLengthExceeded),
+        ])
+        .with_context_limit_override(131_072)
+        .with_output_cap_override(Box::new(|p| {
+            crate::ollama::derive_max_tokens(Some(131_072), p)
+        }));
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("do the task", 10).with_retry_backoff_base(Duration::ZERO);
+
+        let RunResult { outcome, stats } = run(&backend, &tools, &ctx, &config).await;
+        assert_eq!(backend.calls(), 2);
+        assert_eq!(stats.compactions, 0);
+        assert!(matches!(
+            outcome,
+            LoopOutcome::BackendError(BackendError::ContextLengthExceeded)
+        ));
     }
 
     /// The `ContextLengthExceeded` interception: with a limit advertised,

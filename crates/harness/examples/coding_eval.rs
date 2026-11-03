@@ -74,7 +74,11 @@
 //!   control arm), low values (e.g. `1`) force it early (the forcing
 //!   mechanism — at the compiled default of 90 the trigger never fires on
 //!   real work; the highest window fill ever observed across the fleet is
-//!   80.1%). Falls back to `TALOS_COMPACT_THRESHOLD_PCT`, then to the
+//!   80.1%). On a window where the headroom leg is live
+//!   (`harness::engine::COMPACT_OUTPUT_HEADROOM_TOKENS`) the effective trigger
+//!   is `min(pct, limit - OUTPUT_TOKEN_MARGIN - COMPACT_OUTPUT_HEADROOM_TOKENS)`,
+//!   so arms at or above 75 (131,072) / 88 (262,144) are the same arm and the
+//!   live A/B directions are `0` and values below the saturation point. Falls back to `TALOS_COMPACT_THRESHOLD_PCT`, then to the
 //!   compiled default `harness::engine::COMPACT_THRESHOLD_PCT` (90). Empty
 //!   or whitespace-only is treated as unset; a non-numeric value PANICS —
 //!   never a silent fallback, because a typo would silently arm or disarm

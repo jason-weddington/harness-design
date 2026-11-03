@@ -228,13 +228,17 @@
 //!   configured compaction threshold
 //!   (`run_start.config.compact_threshold_pct`, the compiled default being
 //!   [`crate::engine::COMPACT_THRESHOLD_PCT`]) percent of the backend's
-//!   advertised context limit — the reserve (`turn_cap`) is RECORDED but,
-//!   deliberately, not part of the trigger (see
-//!   [`crate::engine::should_compact`]) — and once from the
-//!   `BackendError::ContextLengthExceeded` interception (same payload,
+//!   advertised context limit (the percentage leg), OR the cap the next turn
+//!   would get fell below `crate::engine::COMPACT_OUTPUT_HEADROOM_TOKENS` on
+//!   a `derived`/`clamped` resolution (the headroom leg; see
+//!   [`crate::engine::resolve_compact_trigger`]) — `"threshold"` is reported
+//!   when both legs fire; `reserve` is the cap this pass sends; the headroom
+//!   leg fires on its MAGNITUDE, never by adding it to the prompt — and once
+//!   from the `BackendError::ContextLengthExceeded` interception (same payload,
 //!   different `trigger`). Fields: `iteration` (the pass the compaction
 //!   precedes, 1-based), `trigger` (`"threshold"` — the top-of-pass
-//!   predicate — or `"context_length_exceeded"` — the error-path
+//!   percentage predicate; `"headroom"` — the top-of-pass derived-cap rule;
+//!   or `"context_length_exceeded"` — the error-path
 //!   interception; the branch taken is a first-class recorded value, not
 //!   reconstructed from adjacent events), `limit`, `raw_prompt_tokens`,
 //!   `reserve`, `threshold_pct` (the RESOLVED threshold the run was
@@ -276,13 +280,21 @@
 //!   (`messages.len()` at send time), `block_count` (total content blocks
 //!   summed across those messages), `max_tokens` (the EXACT
 //!   `req.params.max_tokens` sent that iteration — the per-turn cap, which
-//!   on the derived lane moves as the prompt grows). Deliberately lean — it
+//!   on the derived lane moves as the prompt grows), `compact_trigger`
+//!   (`"threshold"` / `"headroom"` / `"context_length_exceeded"` / `null`: the
+//!   rule this pass's top-of-pass compaction resolved, `null` when compaction
+//!   is disabled or the pass has no advertised limit or no measured prompt;
+//!   present even when the walk changed nothing, since a tier-0 walk emits no
+//!   `compaction` event — the event's `trigger` is the join key, and per-leg
+//!   rewrite cost is read as the following
+//!   `model_response.usage.cache_read_tokens`). Deliberately lean — it
 //!   does not re-dump history; a reader reconstructs it (see
 //!   "Reconstruction" below).
 //!
 //!   ```json
 //!   {"event":"model_request","ts":"2026-09-15T02:00:00Z","elapsed_ms":1,
-//!    "iteration":1,"message_count":1,"block_count":1,"max_tokens":128000}
+//!    "iteration":1,"message_count":1,"block_count":1,"max_tokens":128000,
+//!    "compact_trigger":null}
 //!   ```
 //!
 //! - **`backend_error`** — emitted for EVERY failed `backend.turn` inside the
