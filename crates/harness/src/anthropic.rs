@@ -151,7 +151,16 @@ impl AnthropicBackend {
 pub fn output_cap_for_model(model: &str) -> Option<u32> {
     match model {
         "claude-haiku-4-5" => Some(64_000),
-        "claude-sonnet-5" | "claude-opus-4-8" | "claude-opus-5" => Some(128_000),
+        s if s.starts_with("claude-haiku-4-5-") => Some(64_000),
+        "claude-haiku-5-5" | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-opus-4-8"
+        | "claude-opus-5" | "claude-opus-5-5" => Some(128_000),
+        s if s.starts_with("claude-haiku-5-")
+            || s.starts_with("claude-sonnet-5-")
+            || s.starts_with("claude-opus-4-8-")
+            || s.starts_with("claude-opus-5-") =>
+        {
+            Some(128_000)
+        }
         _ => None,
     }
 }
@@ -799,9 +808,32 @@ mod tests {
     #[test]
     fn output_cap_for_model_pins_every_arm() {
         assert_eq!(output_cap_for_model("claude-haiku-4-5"), Some(64_000));
+        assert_eq!(
+            output_cap_for_model("claude-haiku-4-5-20251001"),
+            Some(64_000)
+        );
+        assert_eq!(output_cap_for_model("claude-haiku-5-5"), Some(128_000));
+        assert_eq!(
+            output_cap_for_model("claude-haiku-5-5-20261001"),
+            Some(128_000)
+        );
         assert_eq!(output_cap_for_model("claude-sonnet-5"), Some(128_000));
+        assert_eq!(output_cap_for_model("claude-sonnet-5-5"), Some(128_000));
+        assert_eq!(
+            output_cap_for_model("claude-sonnet-5-5-20261001"),
+            Some(128_000)
+        );
         assert_eq!(output_cap_for_model("claude-opus-4-8"), Some(128_000));
+        assert_eq!(
+            output_cap_for_model("claude-opus-4-8-20260601"),
+            Some(128_000)
+        );
         assert_eq!(output_cap_for_model("claude-opus-5"), Some(128_000));
+        assert_eq!(output_cap_for_model("claude-opus-5-5"), Some(128_000));
+        assert_eq!(
+            output_cap_for_model("claude-opus-5-5-20261001"),
+            Some(128_000)
+        );
         assert_eq!(output_cap_for_model("claude-3-opus"), None);
     }
 
