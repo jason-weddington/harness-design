@@ -26,16 +26,14 @@
 //!
 //! ## `SQLite` crate choice — why `rusqlite` (vs. `sqlx`)
 //!
-//! `rusqlite` 0.31 with the `bundled` feature. Reasons:
+//! `rusqlite` 0.39 with the `bundled` feature. Reasons:
 //!
-//! 1. **License compliance.** Every transitive crate satisfies the
-//!    `MIT / Apache-2.0 / Unicode-3.0` policy in `deny.toml` at this pin.
-//!    Newer `rusqlite` (0.33+) pulls `hashbrown` 0.15 → `foldhash` 0.1
-//!    (Zlib), which is outside the allow list; staying on 0.31 keeps
-//!    `cargo deny` green without widening the policy. `sqlx` would pull a
+//! 1. **License and version alignment.** Every transitive crate satisfies the
+//!    `MIT / Apache-2.0 / Unicode-3.0 / Zlib` policy in `deny.toml`, and
+//!    `0.39` aligns `libsqlite3-sys` (`links = "sqlite3"`) with downstream
+//!    workspace consumers (such as `tightbeam`). `sqlx` would pull a
 //!    much larger tree (`sqlx-core`, `sqlx-macros`, `sqlx-sqlite`, async-rt
-//!    shims, …) with more license surface and more risk of repeating this
-//!    fight on every bump.
+//!    shims, …) with more license surface.
 //! 2. **Right-sized for v1.** v1 is "one process, one `SQLite` file, one
 //!    connection." `sqlx`'s pool / migration / multi-backend machinery is
 //!    out of scope. `rusqlite` is a focused, single-purpose binding.

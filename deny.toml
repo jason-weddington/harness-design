@@ -71,6 +71,7 @@ feature-depth = 1
 # output a note when they are encountered.
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; it reaches us only through askama_derive (proc-macro config parsing at compile time), askama 0.16.1 still depends on it, and no safe upgrade exists. Drop this when askama moves off it." },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained; it reaches us only through aws-smithy-http / aws-smithy-runtime / aws-smithy-types, and no safe upgrade exists. Drop this when aws-smithy moves off it." },
     #"RUSTSEC-0000-0000",
     #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },
     #"a-crate-that-is-yanked@0.1.1", # you can also ignore yanked crate versions if you wish
@@ -117,6 +118,10 @@ allow = [
     # is shipping no roots, which is not a posture worth taking. Added
     # alongside the rest of the rustls stack.
     "CDLA-Permissive-2.0",
+    # Zlib: OSI-approved, permissive, non-copyleft (used by `foldhash` via
+    # `hashbrown` / `rusqlite` 0.39+ / `jsonschema`). Aligned with downstream
+    # workspace policies (`tightbeam/deny.toml`).
+    "Zlib",
 ]
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the
@@ -136,11 +141,6 @@ exceptions = [
     # exception rather than widening `allow`, so a future MIT-0 crate still
     # arrives as a deliberate decision.
     { allow = ["MIT-0"], crate = "borrow-or-share" },
-    # foldhash: Zlib — OSI-approved, permissive, non-copyleft (no attribution
-    # requirement beyond not misrepresenting origin). Reached only via
-    # `jsonschema` -> `referencing` -> `hashbrown` -> `foldhash`. Same reasoning
-    # as above: scoped to this crate, not admitted project-wide.
-    { allow = ["Zlib"], crate = "foldhash" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

@@ -53,7 +53,7 @@ jsonschema = { version = "0.56", default-features = false }
 # only opt back into the bits we actually need (`json` for body
 # serialization, `rustls-tls` for the rustls + webpki-roots HTTPS stack).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
 # rustix: the safe syscall facade (no libc, no unsafe) used by exec.rs for
 # process-group signalling on exec timeout. License: Apache-2.0 WITH
 # LLVM-exception OR Apache-2.0 OR MIT — an OR expression whose Apache-2.0 and

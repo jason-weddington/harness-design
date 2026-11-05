@@ -257,6 +257,11 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
+    /// Remove and return a registered tool by name, if any.
+    pub fn remove(&mut self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.remove(name)
+    }
+
     /// The schemas of all registered tools, in deterministic name order.
     #[must_use]
     pub fn list(&self) -> Vec<Value> {
@@ -451,6 +456,17 @@ mod tests {
         registry.register("echo", Arc::new(EchoTool));
         registry.register("echo", Arc::new(EchoTool));
         assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn remove_unregisters_tool_and_returns_it() {
+        let mut registry = ToolRegistry::new();
+        registry.register("echo", Arc::new(EchoTool));
+        let removed = registry.remove("echo");
+        assert!(removed.is_some());
+        assert!(registry.get("echo").is_none());
+        assert!(registry.list().is_empty());
+        assert!(registry.remove("echo").is_none());
     }
 
     #[test]

@@ -413,6 +413,135 @@ pub struct RunConfig {
     /// `mcp_connect_failed` transcript line after `run_start` on every
     /// invocation. Set via [`RunConfig::with_mcp_reports`].
     pub mcp_reports: Vec<crate::mcp::McpConnectReport>,
+    /// Optional explicit system prompt override (`None` by default).
+    ///
+    /// When `None`, the loop renders [`prompt::render_system_prompt`] (or
+    /// [`prompt::render_answer_system_prompt`] in answer mode). When `Some`,
+    /// this string is used directly as the base system prompt (with any active
+    /// [`Memory::session_slice`] appended after, matching the template path).
+    /// Set via [`RunConfig::with_system_prompt`].
+    pub system_prompt: Option<String>,
+    /// How the loop treats a model turn that makes no tool calls
+    /// ([`StopPolicy::RequireFinish`] by default). Set via
+    /// [`RunConfig::with_stop_policy`].
+    pub stop_policy: StopPolicy,
+    /// Optional live event sink notified as assistant turns, tool calls, and
+    /// compactions occur during the loop (`None` by default). Set via
+    /// [`RunConfig::with_event_sink`].
+    pub event_sink: Option<Arc<dyn EngineEventSink>>,
+}
+
+/// How the engine loop treats a model turn that makes no tool calls
+/// (`calls.is_empty()` and `stop_reason != StopReason::MaxTokens`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopPolicy {
+    /// Autonomous single-task mode (the default): the agent must call
+    /// [`FinishTool`] (`finish`) to complete the run. A turn with no tool
+    /// calls triggers finish-recovery nudges (when armed) or terminates as
+    /// [`LoopOutcome::StoppedWithoutFinish`].
+    #[default]
+    RequireFinish,
+    /// Interactive conversational mode: a turn with no tool calls (and not
+    /// truncated at `max_tokens`) is a clean conversational turn completion.
+    /// [`FinishTool`] and finish-recovery nudges are disabled, the user seed
+    /// is sent without the `# Task` wrapper, and the persisted
+    /// [`RunRecord::disposition`] is left `None` so subsequent turns can
+    /// continue the session.
+    EndTurn,
+}
+
+/// Live progress events emitted by the engine loop when a caller configures
+/// [`RunConfig::with_event_sink`].
+///
+/// Designed for interactive host adapters (such as Tightbeam's `TalosProcess`)
+/// that stream assistant text, reasoning, tool activity, and compaction
+/// progress to a UI while a turn or run is in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    /// A model turn completed and was appended to conversation history.
+    AssistantTurn {
+        /// 1-based logical iteration index within this invocation.
+        iteration: u32,
+        /// Concatenated [`model::ContentBlock::Text`] blocks from the turn.
+        text: String,
+        /// Concatenated [`model::ContentBlock::Reasoning`] blocks from the
+        /// turn (joined with `"\n\n"`), empty when the turn carried none.
+        reasoning: String,
+        /// Tool calls requested by the assistant in this turn, in order.
+        tool_calls: Vec<model::ToolCallRequest>,
+        /// Token usage reported by the backend for this turn.
+        usage: model::Usage,
+        /// Raw prompt footprint (`input + cache_read + cache_write`) of this
+        /// turn, for context-window monitors.
+        raw_prompt_tokens: u64,
+        /// Why the model stopped generating this turn.
+        stop_reason: model::StopReason,
+    },
+    /// A tool call is about to be executed (or evaluated by `finish` /
+    /// suppressed by memory).
+    ToolCallStarted {
+        /// 1-based logical iteration index within this invocation.
+        iteration: u32,
+        /// The tool call's request id.
+        call_id: String,
+        /// The registered tool name.
+        name: String,
+        /// The raw JSON arguments passed to the tool.
+        input: Value,
+    },
+    /// A tool call finished executing (or was rejected/accepted by `finish`
+    /// or suppressed by memory).
+    ToolCallResult {
+        /// 1-based logical iteration index within this invocation.
+        iteration: u32,
+        /// The tool call's request id.
+        call_id: String,
+        /// The registered tool name.
+        name: String,
+        /// Short human-readable summary of the result (or fed-back content
+        /// for `finish` / memory-suppressed calls).
+        summary: String,
+        /// Whether the tool result is an error (`is_error = true`).
+        is_error: bool,
+        /// Path to the offloaded full output when the tool result was
+        /// truncated and offloaded.
+        offload_path: Option<PathBuf>,
+        /// Execution duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// In-run context compaction is about to walk the message history.
+    CompactionStarted {
+        /// 1-based logical iteration index this compaction precedes (or
+        /// occurs during on `ContextLengthExceeded`).
+        iteration: u32,
+        /// Which rule triggered the compaction walk.
+        trigger: CompactTrigger,
+        /// Advertised context window limit of the backend, in tokens.
+        limit: u32,
+        /// Raw prompt tokens measured on the preceding turn.
+        raw_prompt_tokens: u64,
+    },
+    /// In-run context compaction completed a history walk.
+    CompactionCompleted {
+        /// 1-based logical iteration index.
+        iteration: u32,
+        /// Which rule triggered the compaction walk.
+        trigger: CompactTrigger,
+        /// The mechanical outcome of the [`compact_history`] walk (`tier == 0`
+        /// when nothing was old enough to compact).
+        outcome: CompactionOutcome,
+    },
+}
+
+/// Receiver for live [`EngineEvent`] notifications during an engine run or
+/// conversational turn.
+///
+/// Implementations must be `Debug + Send + Sync` so [`RunConfig`] keeps its
+/// `#[derive(Debug, Clone)]` bounds when holding
+/// `Option<Arc<dyn EngineEventSink>>`.
+pub trait EngineEventSink: std::fmt::Debug + Send + Sync {
+    /// Handle one live engine event.
+    fn on_event(&self, event: EngineEvent);
 }
 
 /// The fallback per-turn output cap — re-exported from
@@ -482,6 +611,9 @@ impl RunConfig {
             memory: Arc::new(NoMemory),
             memory_mode: MemoryMode::Off,
             mcp_reports: Vec::new(),
+            system_prompt: None,
+            stop_policy: StopPolicy::RequireFinish,
+            event_sink: None,
         }
     }
 
@@ -631,6 +763,30 @@ impl RunConfig {
     #[must_use]
     pub fn with_mcp_reports(mut self, reports: Vec<crate::mcp::McpConnectReport>) -> Self {
         self.mcp_reports = reports;
+        self
+    }
+
+    /// Override the rendered system prompt with a custom string (`None` by
+    /// default — see [`RunConfig::system_prompt`]).
+    #[must_use]
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Override the stop policy ([`StopPolicy::RequireFinish`] by default —
+    /// see [`RunConfig::stop_policy`]).
+    #[must_use]
+    pub fn with_stop_policy(mut self, policy: StopPolicy) -> Self {
+        self.stop_policy = policy;
+        self
+    }
+
+    /// Attach a live [`EngineEventSink`] callback (`None` by default — see
+    /// [`RunConfig::event_sink`]).
+    #[must_use]
+    pub fn with_event_sink(mut self, sink: Arc<dyn EngineEventSink>) -> Self {
+        self.event_sink = Some(sink);
         self
     }
 }
@@ -2566,7 +2722,10 @@ pub async fn run(
         memory_belief_actions_changed: 0,
         memory_belief_wait_ms: 0,
     };
-    let task_message = prompt::render_task_prompt(&config.task);
+    let task_message = match config.stop_policy {
+        StopPolicy::RequireFinish => prompt::render_task_prompt(&config.task),
+        StopPolicy::EndTurn => config.task.clone(),
+    };
     let initial_messages = vec![Message::User {
         content: vec![UserBlock::Text(task_message)],
     }];
@@ -2679,7 +2838,10 @@ pub async fn run_persisted(
         memory_belief_actions_changed: 0,
         memory_belief_wait_ms: 0,
     };
-    let task_message = prompt::render_task_prompt(&config.task);
+    let task_message = match config.stop_policy {
+        StopPolicy::RequireFinish => prompt::render_task_prompt(&config.task),
+        StopPolicy::EndTurn => config.task.clone(),
+    };
     let initial_messages = vec![Message::User {
         content: vec![UserBlock::Text(task_message)],
     }];
@@ -2693,6 +2855,149 @@ pub async fn run_persisted(
         initial_messages,
         BudgetConsumed::default(),
         None,
+        None,
+    )
+    .await?;
+    stats.wall_clock = start.elapsed();
+    Ok(RunResult { outcome, stats })
+}
+
+/// Drive one interactive conversational turn over `persistence.store` using
+/// [`StopPolicy::EndTurn`].
+///
+/// - Loads any existing [`RunRecord`] for `run_id(&persistence.task_id,
+///   persistence.attempt_n)` from `persistence.store`.
+/// - When a prior record exists, runs [`reconcile_crash_tail`] so any tool
+///   calls interrupted by an earlier task abort or host restart receive
+///   synthetic `is_error = true` tool-result blocks before the new user prompt
+///   is appended.
+/// - Appends `config.task` directly as a [`UserBlock::Text`] without the
+///   `# Task` wrapper used by single-shot task runs (coalescing into the
+///   trailing [`Message::User`] if crash reconciliation or an earlier
+///   pre-response abort left a user message at the tail, preserving strict
+///   User/Assistant alternation).
+/// - Forces [`StopPolicy::EndTurn`] so [`FinishTool`] and finish-recovery
+///   nudges are disabled, and a model response with no tool calls (`stop_reason
+///   != StopReason::MaxTokens`) completes cleanly with `record.disposition`
+///   left `None` for the next conversational turn.
+#[allow(clippy::too_many_lines)]
+pub async fn run_turn(
+    backend: &impl model::ModelBackend,
+    tools: &ToolRegistry,
+    ctx: &ToolCtx,
+    config: &RunConfig,
+    persistence: &Persistence,
+) -> Result<RunResult, StoreError> {
+    let start = Instant::now();
+    let mut stats = RunStats {
+        iterations: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        wall_clock: Duration::ZERO,
+        gates_green_at_exit: false,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        nudges_fired: 0,
+        tree_dirty: false,
+        iters_since_tree_change_at_exit: 0,
+        peak_iters_since_tree_change: 0,
+        mutating_iters: 0,
+        bash_calls_ok: 0,
+        edit_file_calls_ok: 0,
+        invalid_finish_calls: 0,
+        first_invalid_finish_raw: None,
+        no_change_rejections: 0,
+        already_satisfied_check_rejections: 0,
+        answer_schema_rejections: 0,
+        modified_workspace_rejections: 0,
+        last_answer_schema_rejection_raw: None,
+        answer_schema_rejection_streak_peak: 0,
+        answer_schema_rejection_streak_resets: 0,
+        tree_baseline_unobservable: false,
+        compactions: 0,
+        highest_compaction_tier: 0,
+        compaction_tokens_reclaimed: 0,
+        tool_results_elided: 0,
+        compaction_elided_rereads: 0,
+        compaction_repeated_calls: 0,
+        compaction_orphan_tool_results: 0,
+        compaction_pre_reasoning_chars_sum: 0,
+        compaction_pre_reasoning_turns: 0,
+        post_compaction_reasoning_chars: Vec::new(),
+        memory_annotations: 0,
+        memory_denies: 0,
+        memory_kb_tool_calls: 0,
+        memory_deny_overrides: 0,
+        memory_degraded: None,
+        mcp_tool_calls: 0,
+        mcp_tool_call_errors: 0,
+        memory_events_sent: 0,
+        memory_events_failed: 0,
+        memory_events_capped: 0,
+        memory_digests_sent: 0,
+        memory_digests_failed: 0,
+        cache_miss_model_changed: 0,
+        cache_miss_system_changed: 0,
+        cache_miss_tools_changed: 0,
+        cache_miss_messages_changed: 0,
+        cache_miss_other: 0,
+        cache_missed_input_tokens: 0,
+        memory_belief_eligible_turns: 0,
+        memory_belief_checks: 0,
+        memory_belief_injections: 0,
+        memory_belief_suppressed_calls: 0,
+        memory_belief_timeouts: 0,
+        memory_belief_errors: 0,
+        memory_belief_actions_changed: 0,
+        memory_belief_wait_ms: 0,
+    };
+    let turn_config = config.clone().with_stop_policy(StopPolicy::EndTurn);
+    let rid = run_id(&persistence.task_id, persistence.attempt_n);
+    let (initial_messages, initial_consumed, override_persist) =
+        if let Some(record) = persistence.store.load(&rid).await? {
+            let mut messages = reconcile_crash_tail(&record, &persistence.store, &rid).await?;
+            if let Some(Message::User { content }) = messages.last_mut() {
+                content.push(UserBlock::Text(turn_config.task.clone()));
+            } else {
+                messages.push(Message::User {
+                    content: vec![UserBlock::Text(turn_config.task.clone())],
+                });
+            }
+            let initial_consumed = record.budgets.consumed;
+            let mut updated = record;
+            updated.disposition = None;
+            if persistence.backend_settings.is_some() {
+                updated
+                    .backend_settings
+                    .clone_from(&persistence.backend_settings);
+            }
+            updated.messages.clone_from(&messages);
+            persistence.store.checkpoint(&rid, &updated).await?;
+            (
+                messages,
+                initial_consumed,
+                Some(RunPersist {
+                    rid,
+                    record: updated,
+                }),
+            )
+        } else {
+            let messages = vec![Message::User {
+                content: vec![UserBlock::Text(turn_config.task.clone())],
+            }];
+            (messages, BudgetConsumed::default(), None)
+        };
+
+    let outcome = run_loop_impl(
+        backend,
+        tools,
+        ctx,
+        &turn_config,
+        Some(persistence),
+        &mut stats,
+        initial_messages,
+        initial_consumed,
+        override_persist,
         None,
     )
     .await?;
@@ -3406,7 +3711,7 @@ fn compact_stub_args(input: &Value) -> String {
 // best as one function — splitting it would hide the tier ordering the
 // outcome's `tier` field depends on.
 #[allow(clippy::too_many_lines, clippy::ptr_arg)]
-fn compact_history(
+pub fn compact_history(
     messages: &mut Vec<Message>,
     ctx: &ToolCtx,
     tier1_retention: usize,
@@ -4393,6 +4698,19 @@ async fn run_loop_body(
     // no second mode field to drift out of sync with it.
     let answer_mode = config.answer_schema.is_some();
 
+    // In conversational `StopPolicy::EndTurn` mode, `FinishTool` is disabled:
+    // strip `finish` if the caller passed a standard/answer registry so it is
+    // neither advertised in the prompt/tool schemas nor callable.
+    let conversational_tools: Option<ToolRegistry> =
+        if config.stop_policy == StopPolicy::EndTurn && tools.get(FINISH_TOOL_NAME).is_some() {
+            let mut reg = tools.clone();
+            reg.remove(FINISH_TOOL_NAME);
+            Some(reg)
+        } else {
+            None
+        };
+    let tools: &ToolRegistry = conversational_tools.as_ref().unwrap_or(tools);
+
     // ---- memory seam: run-start sequence (see `crate::memory`) ----
     // Off means the Memory is never called: every surface stays
     // byte-identical to an engine without the seam.
@@ -4417,8 +4735,12 @@ async fn run_loop_body(
     // OWN template (`answer_system_prompt.md`): a read-only analyst frame
     // with no verification section and only `answer`/`blocked`/`failed` as
     // terminals. `system_prompt.md` is left byte-identical, so the
-    // tier-1/tier-2 eval-parity rule gains no new surface.
-    let system = if answer_mode {
+    // tier-1/tier-2 eval-parity rule gains no new surface. When
+    // `config.system_prompt` is `Some`, the caller-supplied override replaces
+    // the template render directly.
+    let system = if let Some(custom) = &config.system_prompt {
+        custom.clone()
+    } else if answer_mode {
         prompt::render_answer_system_prompt(&prompt::tool_lines(tools))
     } else {
         prompt::render_system_prompt(
@@ -4787,13 +5109,22 @@ async fn run_loop_body(
         if let (Some((limit, raw_prompt_tokens)), Some(trigger)) = (limit_and_raw, compact_trigger)
         {
             compacted_this_pass = true;
+            let compaction_iter = stats.iterations + 1;
+            if let Some(sink) = &config.event_sink {
+                sink.on_event(EngineEvent::CompactionStarted {
+                    iteration: compaction_iter,
+                    trigger,
+                    limit,
+                    raw_prompt_tokens,
+                });
+            }
             let outcome = compact_history(
                 &mut messages,
                 ctx,
                 COMPACT_RETENTION_ASSISTANT_MSGS,
                 COMPACT_REASONING_TAIL_CHARS,
                 // The pass this compaction precedes, 1-based.
-                stats.iterations + 1,
+                compaction_iter,
             );
             if outcome.tier > 0 {
                 record_compaction(
@@ -4801,13 +5132,20 @@ async fn run_loop_body(
                     stats,
                     &mut compaction,
                     writer,
-                    stats.iterations + 1,
+                    compaction_iter,
                     trigger.as_str(),
                     limit,
                     raw_prompt_tokens,
                     turn_cap,
                     config.compact_threshold_pct,
                 );
+            }
+            if let Some(sink) = &config.event_sink {
+                sink.on_event(EngineEvent::CompactionCompleted {
+                    iteration: compaction_iter,
+                    trigger,
+                    outcome,
+                });
             }
         }
 
@@ -4916,6 +5254,16 @@ async fn run_loop_body(
                         && let Some(limit) = backend.context_limit()
                     {
                         compacted_this_pass = true;
+                        let trigger = CompactTrigger::ContextLengthExceeded;
+                        let raw_before = last_raw_prompt_tokens.unwrap_or(0);
+                        if let Some(sink) = &config.event_sink {
+                            sink.on_event(EngineEvent::CompactionStarted {
+                                iteration: stats.iterations,
+                                trigger,
+                                limit,
+                                raw_prompt_tokens: raw_before,
+                            });
+                        }
                         let outcome = compact_history(
                             &mut messages,
                             ctx,
@@ -4930,12 +5278,19 @@ async fn run_loop_body(
                                 &mut compaction,
                                 writer,
                                 stats.iterations,
-                                CompactTrigger::ContextLengthExceeded.as_str(),
+                                trigger.as_str(),
                                 limit,
-                                last_raw_prompt_tokens.unwrap_or(0),
+                                raw_before,
                                 turn_cap,
                                 config.compact_threshold_pct,
                             );
+                        }
+                        if let Some(sink) = &config.event_sink {
+                            sink.on_event(EngineEvent::CompactionCompleted {
+                                iteration: stats.iterations,
+                                trigger,
+                                outcome,
+                            });
                         }
                         continue;
                     }
@@ -5107,10 +5462,11 @@ async fn run_loop_body(
         // for nudge-status telemetry if this turn follows a nudge without
         // producing an accepted finish(done).
         let turn_text = turn.text();
-        // Joined only when memory is active; shared by `observe(Turn)` and
-        // the belief-check request.
+        // Joined when memory is active or an event sink is attached; shared
+        // by `observe(Turn)`, `EngineEvent::AssistantTurn`, and the
+        // belief-check request.
         let memory_active = memory_run.as_ref().is_some_and(|m| m.active);
-        let reasoning: String = if memory_active {
+        let reasoning: String = if memory_active || config.event_sink.is_some() {
             turn.content
                 .iter()
                 .filter_map(|b| match b {
@@ -5127,6 +5483,17 @@ async fn run_loop_body(
                 iteration: stats.iterations,
                 reasoning: &reasoning,
                 text: &turn_text,
+            });
+        }
+        if let Some(sink) = &config.event_sink {
+            sink.on_event(EngineEvent::AssistantTurn {
+                iteration: stats.iterations,
+                text: turn_text.clone(),
+                reasoning: reasoning.clone(),
+                tool_calls: calls.clone(),
+                usage: turn.usage,
+                raw_prompt_tokens,
+                stop_reason: turn.stop_reason.clone(),
             });
         }
         if writer.is_enabled() {
@@ -5243,6 +5610,15 @@ async fn run_loop_body(
                     p.store.checkpoint(&ctx.rid, &ctx.record).await?;
                 }
                 return Ok(LoopOutcome::Finished(disposition));
+            }
+
+            // Conversational mode (`StopPolicy::EndTurn`): a non-truncated
+            // turn with no tool calls is a clean turn completion. The
+            // mid-iteration checkpoint above already persisted the assistant
+            // reply and updated `budgets.consumed` while leaving
+            // `record.disposition` as `None` for the next user turn.
+            if config.stop_policy == StopPolicy::EndTurn {
+                return Ok(LoopOutcome::StoppedWithoutFinish);
             }
 
             // Finish-recovery at the stop terminal: when the harness has
@@ -5454,6 +5830,14 @@ async fn run_loop_body(
             if let Some((fact, entry_id)) = &belief_injection {
                 let content = memory::belief_check_content(fact, entry_id);
                 let result = ToolResult::error(content.clone());
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::ToolCallStarted {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        input: call.input.clone(),
+                    });
+                }
                 if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
                     p.store
                         .append_event(
@@ -5478,6 +5862,17 @@ async fn run_loop_body(
                             },
                         )
                         .await?;
+                }
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::ToolCallResult {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        summary: result.summary.clone(),
+                        is_error: true,
+                        offload_path: None,
+                        duration_ms: 0,
+                    });
                 }
                 if writer.is_enabled() {
                     writer.emit(
@@ -5533,8 +5928,20 @@ async fn run_loop_body(
             // a later finish (or a finish while one is already accepted)
             // still executes as a normal tool invocation so its
             // acknowledgement lands in the fed-back batch alongside the
-            // earlier calls.
-            if call.name == FINISH_TOOL_NAME && finish.is_none() {
+            // earlier calls. In `StopPolicy::EndTurn`, `finish` is never
+            // registered or intercepted as a termination claim.
+            if config.stop_policy == StopPolicy::RequireFinish
+                && call.name == FINISH_TOOL_NAME
+                && finish.is_none()
+            {
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::ToolCallStarted {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        input: call.input.clone(),
+                    });
+                }
                 let call_start = Instant::now();
                 let outcome = handle_finish_call(
                     &call.id,
@@ -5548,6 +5955,23 @@ async fn run_loop_body(
                 .await;
                 let duration_ms =
                     u64::try_from(call_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Some(sink) = &config.event_sink {
+                    let UserBlock::ToolResult {
+                        content, is_error, ..
+                    } = &outcome.result
+                    else {
+                        unreachable!("handle_finish_call always returns a ToolResult");
+                    };
+                    sink.on_event(EngineEvent::ToolCallResult {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        summary: content.clone(),
+                        is_error: *is_error,
+                        offload_path: None,
+                        duration_ms,
+                    });
+                }
                 if writer.is_enabled() {
                     let UserBlock::ToolResult {
                         call_id,
@@ -5741,6 +6165,14 @@ async fn run_loop_body(
                 if let Some((memory::AppliedMode::DenyOnce, fact, entry_id)) = &memory_applied {
                     let content = memory::deny_content(fact, entry_id);
                     let result = ToolResult::error(content.clone());
+                    if let Some(sink) = &config.event_sink {
+                        sink.on_event(EngineEvent::ToolCallStarted {
+                            iteration: stats.iterations,
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            input: call.input.clone(),
+                        });
+                    }
                     if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
                         p.store
                             .append_event(
@@ -5765,6 +6197,17 @@ async fn run_loop_body(
                                 },
                             )
                             .await?;
+                    }
+                    if let Some(sink) = &config.event_sink {
+                        sink.on_event(EngineEvent::ToolCallResult {
+                            iteration: stats.iterations,
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            summary: result.summary.clone(),
+                            is_error: true,
+                            offload_path: None,
+                            duration_ms: 0,
+                        });
                     }
                     if writer.is_enabled() {
                         writer.emit(
@@ -5795,6 +6238,14 @@ async fn run_loop_body(
 
                 // Non-finish tool call: append ToolCallStarted before invoke,
                 // ToolCallResult after invoke (log-then-snapshot discipline).
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::ToolCallStarted {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        input: call.input.clone(),
+                    });
+                }
                 if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
                     p.store
                         .append_event(
@@ -5837,6 +6288,17 @@ async fn run_loop_body(
                             },
                         )
                         .await?;
+                }
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::ToolCallResult {
+                        iteration: stats.iterations,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        summary: result.summary.clone(),
+                        is_error: result.is_error,
+                        offload_path: result.offload_path.clone(),
+                        duration_ms,
+                    });
                 }
 
                 let mut content = render_tool_result(&result);
@@ -5997,12 +6459,14 @@ async fn run_loop_body(
             .max(iters_since_tree_change);
 
         // Detection / high-precision trip — evaluated after the counter
-        // update, only when finish-recovery is enabled (`max_nudges > 0`).
+        // update, only when finish-recovery is enabled (`max_nudges > 0`) and
+        // `StopPolicy::RequireFinish` is active.
         // A RED gate (`last_gate_green == false`) MUST NOT trip — that case
         // falls through unchanged to the existing MaxIterations cap.
         // A belief-check-injected turn neither nudges nor trips the
         // FinishDiscipline terminal: the model has a correction to act on.
-        if config.max_nudges > 0
+        if config.stop_policy == StopPolicy::RequireFinish
+            && config.max_nudges > 0
             && !belief_injected
             && last_gate_green
             && iters_since_tree_change >= config.static_tree_k
@@ -6242,7 +6706,7 @@ async fn run_loop_body(
 ///   [`Event::ToolCallStarted`] (e.g. [`Event::BudgetTick`]) are filtered out
 ///   before the walk. Also appends one synthetic [`Event::ToolCallResult`] to
 ///   the log for the dangling Started, so the log is clean on the next resume.
-async fn reconcile_crash_tail(
+pub async fn reconcile_crash_tail(
     record: &RunRecord,
     store: &Arc<dyn RunStore>,
     run_id: &str,
@@ -20939,7 +21403,7 @@ mod tests {
         type AdviceFn = Box<dyn Fn(&ToolCallView) -> Advice + Send + Sync>;
 
         /// A scriptable in-test memory counting every method call.
-        struct FakeMemory {
+        pub(super) struct FakeMemory {
             counters: Arc<Counters>,
             slice: Option<String>,
             degraded: Option<String>,
@@ -20964,7 +21428,7 @@ mod tests {
         }
 
         impl FakeMemory {
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 Self {
                     counters: Arc::new(Counters::default()),
                     slice: None,
@@ -20981,7 +21445,7 @@ mod tests {
                     belief_hang: false,
                 }
             }
-            fn beliefs(
+            pub(super) fn beliefs(
                 self,
                 outcomes: impl IntoIterator<Item = Option<crate::memory::BeliefCheckOutcome>>,
             ) -> Self {
@@ -20992,7 +21456,7 @@ mod tests {
                 self.flush_result = r;
                 self
             }
-            fn slice(mut self, s: &str) -> Self {
+            pub(super) fn slice(mut self, s: &str) -> Self {
                 self.slice = Some(s.into());
                 self
             }
@@ -21009,7 +21473,7 @@ mod tests {
                 ));
                 self
             }
-            fn advice(
+            pub(super) fn advice(
                 mut self,
                 f: impl Fn(&ToolCallView) -> Advice + Send + Sync + 'static,
             ) -> Self {
@@ -23397,5 +23861,448 @@ mod tests {
         assert_eq!(stats["cache_miss_model_changed"], 0);
         assert_eq!(stats["cache_miss_system_changed"], 0);
         assert_eq!(stats["cache_miss_messages_changed"], 0);
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingEventSink {
+        events: std::sync::Mutex<Vec<super::EngineEvent>>,
+    }
+
+    impl super::EngineEventSink for RecordingEventSink {
+        fn on_event(&self, event: super::EngineEvent) {
+            self.events.lock().expect("lock").push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn with_system_prompt_overrides_default_and_appends_memory_slice() {
+        let backend = MockBackend::from_turns(vec![finish_call(
+            "c1",
+            serde_json::json!({"disposition": "done", "summary": "done"}),
+        )]);
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let mem = Arc::new(memory_seam::FakeMemory::new().slice("KB slice line"));
+        let config = RunConfig::new("do work", 3)
+            .with_system_prompt("Custom Tightbeam Runner System Prompt")
+            .with_memory(mem, crate::memory::MemoryMode::Annotate);
+        let res = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
+        let systems = backend.systems_seen();
+        assert_eq!(
+            systems[0].as_deref(),
+            Some(
+                "Custom Tightbeam Runner System Prompt\n\n# Knowledge base memory\n\nKB slice line"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_policy_end_turn_strips_finish_omits_task_header_and_skips_nudges() {
+        let backend = MockBackend::from_turns(vec![
+            turn_with(
+                vec![tool_call("c1", "bash", serde_json::json!({"text": "ls"}))],
+                StopReason::ToolUse,
+            ),
+            turn_with(
+                vec![ContentBlock::Text("Here is the directory listing.".into())],
+                StopReason::EndTurn,
+            ),
+        ]);
+        let mut tools = registry_with_finish_and_echo();
+        tools.register("bash", Arc::new(EchoTool));
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("List files in the repo please.", 5)
+            .with_stop_policy(super::StopPolicy::EndTurn)
+            .with_max_nudges(2);
+        let res = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(res.outcome, LoopOutcome::StoppedWithoutFinish));
+        assert_eq!(res.stats.iterations, 2);
+        assert_eq!(res.stats.nudges_fired, 0);
+
+        let tools_seen = backend.tools_seen();
+        // Finish tool was stripped from schemas passed to the backend.
+        assert!(
+            tools_seen[0].iter().all(|s| s["name"] != FINISH_TOOL_NAME),
+            "finish tool must be omitted when StopPolicy::EndTurn is active"
+        );
+        // First user message is raw text without `# Task` wrapper.
+        let messages_seen = backend.messages_seen();
+        assert_eq!(
+            messages_seen[0][0],
+            Message::User {
+                content: vec![UserBlock::Text("List files in the repo please.".into())],
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn run_turn_persists_multi_turn_conversation_and_reconciles_crash_tail() {
+        let store: Arc<dyn RunStore> =
+            Arc::new(SqliteRunStore::open_in_memory().expect("in-memory sqlite"));
+        let persistence = Persistence {
+            store: Arc::clone(&store),
+            task_id: "runner-session-1".to_string(),
+            attempt_n: 1,
+            model_label: "ollama:glm-5.3:cloud".to_string(),
+            backend_settings: None,
+        };
+        let mut tools = ToolRegistry::new();
+        tools.register("finish", Arc::new(FinishTool::default()));
+        tools.register("echo", Arc::new(EchoTool));
+        let ctx = ToolCtx::stub();
+
+        // Turn 1: user says hello, assistant calls echo then replies with text.
+        let backend1 = MockBackend::from_turns(vec![
+            turn_with(
+                vec![tool_call("tc-1", "echo", serde_json::json!({"text": "1"}))],
+                StopReason::ToolUse,
+            ),
+            turn_with(
+                vec![ContentBlock::Text("Hello! Echo completed.".into())],
+                StopReason::EndTurn,
+            ),
+        ]);
+        let cfg1 = RunConfig::new("Hello Talos", 5)
+            .with_system_prompt("Runner system prompt")
+            .with_stop_policy(super::StopPolicy::EndTurn);
+        let res1 = super::run_turn(&backend1, &tools, &ctx, &cfg1, &persistence)
+            .await
+            .expect("turn 1 ok");
+        assert!(matches!(res1.outcome, LoopOutcome::StoppedWithoutFinish));
+
+        let rid = run_id(&persistence.task_id, persistence.attempt_n);
+        let loaded_t1 = store.load(&rid).await.expect("load").expect("record");
+        assert!(
+            loaded_t1.disposition.is_none(),
+            "conversational turn must leave disposition None"
+        );
+        assert_eq!(loaded_t1.messages.len(), 4);
+
+        // Turn 2: user sends a follow-up question; assistant replies directly.
+        let backend2 = MockBackend::from_turns(vec![turn_with(
+            vec![ContentBlock::Text("Second turn reply.".into())],
+            StopReason::EndTurn,
+        )]);
+        let cfg2 =
+            RunConfig::new("Follow-up question", 5).with_system_prompt("Runner system prompt");
+        let res2 = super::run_turn(&backend2, &tools, &ctx, &cfg2, &persistence)
+            .await
+            .expect("turn 2 ok");
+        assert!(matches!(res2.outcome, LoopOutcome::StoppedWithoutFinish));
+
+        let loaded_t2 = store.load(&rid).await.expect("load").expect("record");
+        assert!(loaded_t2.disposition.is_none());
+        assert_eq!(loaded_t2.messages.len(), 6);
+
+        // Simulate an interrupted tool call at the end of turn 2 (assistant message
+        // with a dangling tool call in the snapshot), then run turn 3 and verify
+        // reconcile_crash_tail synthesizes the interrupted ToolResult and coalesces
+        // the new user prompt into that trailing Message::User.
+        let mut dangling = loaded_t2;
+        dangling.messages.push(Message::Assistant {
+            content: vec![ContentBlock::ToolCall(ToolCallRequest {
+                id: "dangling-call-1".to_string(),
+                name: "echo".to_string(),
+                input: serde_json::json!({"interrupted": true}),
+            })],
+        });
+        store
+            .append_event(
+                &rid,
+                Event::ModelCall {
+                    seq: 0,
+                    model: "ollama:glm-5.3:cloud".to_string(),
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                },
+            )
+            .await
+            .expect("append");
+        store
+            .append_event(
+                &rid,
+                Event::ToolCallStarted {
+                    seq: 0,
+                    name: "echo".to_string(),
+                    args: serde_json::json!({"interrupted": true}),
+                    call_id: "dangling-call-1".to_string(),
+                },
+            )
+            .await
+            .expect("append");
+        store
+            .checkpoint(&rid, &dangling)
+            .await
+            .expect("checkpoint dangling");
+
+        let backend3 = MockBackend::from_turns(vec![turn_with(
+            vec![ContentBlock::Text("Recovered after interrupt.".into())],
+            StopReason::EndTurn,
+        )]);
+        let cfg3 = RunConfig::new("Continue after interrupt", 5);
+        let res3 = super::run_turn(
+            &backend3,
+            &tools,
+            &ctx,
+            &cfg3,
+            &Persistence {
+                store: Arc::clone(&store),
+                task_id: "runner-session-1".to_string(),
+                attempt_n: 1,
+                model_label: "ollama:glm-5.3:cloud".to_string(),
+                backend_settings: Some(BackendSettings {
+                    kind: BackendKind::Ollama,
+                    model: "glm-5.3:cloud".to_string(),
+                    think: None,
+                    num_ctx: None,
+                    num_ctx_source: None,
+                    max_tokens: None,
+                    max_tokens_source: None,
+                    keep_alive: None,
+                }),
+            },
+        )
+        .await
+        .expect("turn 3 ok");
+        assert!(matches!(res3.outcome, LoopOutcome::StoppedWithoutFinish));
+
+        let messages_seen3 = backend3.messages_seen();
+        // The reconciled User message has both the synthetic ToolResult AND the new UserBlock::Text.
+        let reconciled_user = &messages_seen3[0][messages_seen3[0].len() - 1];
+        assert_eq!(
+            reconciled_user,
+            &Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "dangling-call-1".to_string(),
+                        content: "interrupted by host restart".to_string(),
+                        is_error: true,
+                    },
+                    UserBlock::Text("Continue after interrupt".to_string()),
+                ],
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn event_sink_emits_turn_tool_and_compaction_events() {
+        let sink = Arc::new(RecordingEventSink::default());
+        let mut turn1 = turn_with_usage(
+            vec![
+                ContentBlock::Reasoning {
+                    text: "r".repeat(3_000),
+                    opaque: None,
+                },
+                ContentBlock::Text("Calling echo".to_string()),
+                tool_call("c1", "echo", serde_json::json!({"text": "1"})),
+            ],
+            StopReason::ToolUse,
+            Usage {
+                input_tokens: 950,
+                output_tokens: 50,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            },
+        );
+        turn1.cache_miss_reason = None;
+        let turn2 = finish_call(
+            "c2",
+            serde_json::json!({"disposition": "done", "summary": "all good"}),
+        );
+        let backend =
+            MockBackend::from_turns(vec![turn1, turn2]).with_context_limit_override(1_000);
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("test sink", 5)
+            .with_compact_threshold_pct(90)
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
+        let res = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
+
+        let events = sink.events.lock().expect("lock").clone();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                super::EngineEvent::AssistantTurn {
+                    iteration: 1,
+                    text,
+                    reasoning,
+                    ..
+                } if text == "Calling echo" && reasoning.len() == 3_000
+            )),
+            "expected AssistantTurn for iteration 1, got {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallStarted {
+                iteration: 1,
+                call_id,
+                name,
+                ..
+            } if call_id == "c1" && name == "echo"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallResult {
+                iteration: 1,
+                call_id,
+                name,
+                is_error: false,
+                ..
+            } if call_id == "c1" && name == "echo"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::CompactionStarted {
+                iteration: 2,
+                trigger: CompactTrigger::Threshold,
+                limit: 1_000,
+                raw_prompt_tokens: 950,
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::CompactionCompleted {
+                iteration: 2,
+                trigger: CompactTrigger::Threshold,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallStarted {
+                iteration: 2,
+                call_id,
+                name,
+                ..
+            } if call_id == "c2" && name == FINISH_TOOL_NAME
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallResult {
+                iteration: 2,
+                call_id,
+                name,
+                is_error: false,
+                ..
+            } if call_id == "c2" && name == FINISH_TOOL_NAME
+        )));
+    }
+
+    #[tokio::test]
+    async fn event_sink_emits_on_context_length_exceeded_and_memory_suppression() {
+        let sink = Arc::new(RecordingEventSink::default());
+        let backend = MockBackend::new(vec![
+            Ok(turn_with(
+                vec![tool_call("c1", "echo", serde_json::json!({"a": 1}))],
+                StopReason::ToolUse,
+            )),
+            Err(BackendError::ContextLengthExceeded),
+            Ok(finish_call(
+                "c2",
+                serde_json::json!({"disposition": "done", "summary": "done"}),
+            )),
+        ])
+        .with_context_limit_override(100_000);
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let mem =
+            Arc::new(
+                memory_seam::FakeMemory::new().advice(|_| crate::memory::Advice::DenyOnce {
+                    fact: "avoid echo a=1".to_string(),
+                    entry_id: "kb-1".to_string(),
+                }),
+            );
+        let config = RunConfig::new("test cle", 5)
+            .with_memory(mem, crate::memory::MemoryMode::DenyOnce)
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
+        let res = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
+
+        let events = sink.events.lock().expect("lock").clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallResult {
+                iteration: 1,
+                call_id,
+                is_error: true,
+                ..
+            } if call_id == "c1"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::CompactionStarted {
+                iteration: 2,
+                trigger: CompactTrigger::ContextLengthExceeded,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::CompactionCompleted {
+                iteration: 2,
+                trigger: CompactTrigger::ContextLengthExceeded,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn event_sink_emits_on_belief_check_suppression() {
+        let sink = Arc::new(RecordingEventSink::default());
+        let backend = MockBackend::from_turns(vec![
+            turn_with(
+                vec![tool_call("c1", "echo", serde_json::json!({"b": 1}))],
+                StopReason::ToolUse,
+            ),
+            finish_call(
+                "c2",
+                serde_json::json!({"disposition": "done", "summary": "done"}),
+            ),
+        ]);
+        let tools = registry_with_finish_and_echo();
+        let ctx = ToolCtx::stub();
+        let mem = Arc::new(memory_seam::FakeMemory::new().beliefs([Some(
+            crate::memory::BeliefCheckOutcome::Response(crate::memory::BeliefCheckResponse {
+                matches: vec![crate::memory::BeliefCheckMatch {
+                    entry_id: "kb-99".to_string(),
+                    corrected_fact: "do not call echo b=1".to_string(),
+                    score: 0.95,
+                }],
+                threshold: 0.8,
+                matcher_version: "v1".to_string(),
+                reason: "checked".to_string(),
+                candidates: 5,
+                scored: 5,
+            }),
+        )]));
+        let config = RunConfig::new("test belief sink", 5)
+            .with_memory(mem, crate::memory::MemoryMode::BeliefCheck)
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
+        let res = run(&backend, &tools, &ctx, &config).await;
+        assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
+
+        let events = sink.events.lock().expect("lock").clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallStarted {
+                iteration: 1,
+                call_id,
+                ..
+            } if call_id == "c1"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::ToolCallResult {
+                iteration: 1,
+                call_id,
+                is_error: true,
+                ..
+            } if call_id == "c1"
+        )));
     }
 }
