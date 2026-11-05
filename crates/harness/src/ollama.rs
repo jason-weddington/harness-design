@@ -1007,10 +1007,10 @@ fn build_request_body<'a>(
                         }
                     }
                 }
+                messages.extend(tool_messages);
                 if !text_parts.is_empty() {
                     messages.push(WireMessage::simple("user", text_parts.join("\n\n")));
                 }
-                messages.extend(tool_messages);
             }
             Message::Assistant { content } => {
                 let mut text_parts: Vec<&str> = Vec::new();
@@ -2184,6 +2184,56 @@ mod tests {
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["tool_name"], "search");
         assert_eq!(msgs[2]["content"], "for first");
+    }
+
+    #[tokio::test]
+    async fn tool_results_precede_trailing_user_text_in_same_user_message() {
+        let server = MockServer::start().await;
+        mount_success(
+            &server,
+            &json!({
+                "message": {"role": "assistant", "content": "steered"},
+                "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1
+            })
+            .to_string(),
+        )
+        .await;
+
+        let messages = vec![
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(ToolCallRequest {
+                    id: "ollama-call-0".to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({"path": "a.rs"}),
+                })],
+            },
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "ollama-call-0".to_string(),
+                        content: "contents".to_string(),
+                        is_error: false,
+                    },
+                    UserBlock::Text("steered mid-turn".to_string()),
+                ],
+            },
+        ];
+        let tools: Vec<Value> = vec![];
+        let p = params();
+        let req = simple_req(&messages, &tools, &p);
+
+        let backend = OllamaBackend::new("qwen3.6", server.uri());
+        backend.turn(&req).await.expect("turn ok");
+
+        let received = server.received_requests().await.unwrap();
+        let parsed: Value = serde_json::from_slice(&received[0].body).unwrap();
+        let msgs = parsed["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_name"], "read_file");
+        assert_eq!(msgs[1]["content"], "contents");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "steered mid-turn");
     }
 
     // ---- (d) thinking echo -------------------------------------------------

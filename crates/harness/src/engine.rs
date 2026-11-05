@@ -429,6 +429,67 @@ pub struct RunConfig {
     /// compactions occur during the loop (`None` by default). Set via
     /// [`RunConfig::with_event_sink`].
     pub event_sink: Option<Arc<dyn EngineEventSink>>,
+    /// Optional thread-safe inbox for injecting user messages mid-turn
+    /// ("inject while busy", `None` by default). Set via
+    /// [`RunConfig::with_turn_inbox`].
+    pub turn_inbox: Option<TurnInbox>,
+}
+
+/// Thread-safe queue of user messages injected while an interactive turn is
+/// already running ("inject while busy").
+///
+/// Cloning a [`TurnInbox`] shares the underlying queue, so an interactive
+/// runner adapter can retain a handle while passing a clone into
+/// [`RunConfig::with_turn_inbox`].
+#[derive(Clone, Debug, Default)]
+pub struct TurnInbox {
+    queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl TurnInbox {
+    /// Create an empty inbox.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue a user message to be injected into the active turn.
+    ///
+    /// # Panics
+    ///
+    /// Only if the internal mutex was poisoned.
+    pub fn push(&self, message: impl Into<String>) {
+        self.queue
+            .lock()
+            .expect("turn inbox mutex poisoned")
+            .push_back(message.into());
+    }
+
+    /// Drain all queued messages in FIFO order.
+    ///
+    /// # Panics
+    ///
+    /// Only if the internal mutex was poisoned.
+    #[must_use]
+    pub fn drain(&self) -> Vec<String> {
+        self.queue
+            .lock()
+            .expect("turn inbox mutex poisoned")
+            .drain(..)
+            .collect()
+    }
+
+    /// Clear any undelivered messages (for example, after an interrupted turn).
+    ///
+    /// # Panics
+    ///
+    /// Only if the internal mutex was poisoned.
+    pub fn clear(&self) {
+        self.queue
+            .lock()
+            .expect("turn inbox mutex poisoned")
+            .clear();
+    }
 }
 
 /// How the engine loop treats a model turn that makes no tool calls
@@ -531,6 +592,14 @@ pub enum EngineEvent {
         /// when nothing was old enough to compact).
         outcome: CompactionOutcome,
     },
+    /// Queued user messages from [`TurnInbox`] were drained into the
+    /// conversation history during an active turn.
+    UserMessageInjected {
+        /// 1-based logical iteration index in which the messages were drained.
+        iteration: u32,
+        /// Number of injected user messages appended at this drain point.
+        count: usize,
+    },
 }
 
 /// Receiver for live [`EngineEvent`] notifications during an engine run or
@@ -614,6 +683,7 @@ impl RunConfig {
             system_prompt: None,
             stop_policy: StopPolicy::RequireFinish,
             event_sink: None,
+            turn_inbox: None,
         }
     }
 
@@ -787,6 +857,14 @@ impl RunConfig {
     #[must_use]
     pub fn with_event_sink(mut self, sink: Arc<dyn EngineEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    /// Attach a [`TurnInbox`] so a concurrent caller can inject user messages
+    /// into an active turn (`None` by default — see [`RunConfig::turn_inbox`]).
+    #[must_use]
+    pub fn with_turn_inbox(mut self, inbox: TurnInbox) -> Self {
+        self.turn_inbox = Some(inbox);
         self
     }
 }
@@ -5613,12 +5691,35 @@ async fn run_loop_body(
             }
 
             // Conversational mode (`StopPolicy::EndTurn`): a non-truncated
-            // turn with no tool calls is a clean turn completion. The
-            // mid-iteration checkpoint above already persisted the assistant
-            // reply and updated `budgets.consumed` while leaving
-            // `record.disposition` as `None` for the next user turn.
+            // turn with no tool calls is a clean turn completion, UNLESS a
+            // concurrent caller injected a message into `turn_inbox` while
+            // `backend.turn` was in flight — in which case we drain the inbox,
+            // append a fresh `Message::User`, checkpoint, and continue the
+            // loop so the steered message is answered in the same execution.
             if config.stop_policy == StopPolicy::EndTurn {
-                return Ok(LoopOutcome::StoppedWithoutFinish);
+                let injected = config
+                    .turn_inbox
+                    .as_ref()
+                    .map(TurnInbox::drain)
+                    .unwrap_or_default();
+                if injected.is_empty() {
+                    return Ok(LoopOutcome::StoppedWithoutFinish);
+                }
+                let count = injected.len();
+                messages.push(Message::User {
+                    content: injected.into_iter().map(UserBlock::Text).collect(),
+                });
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::UserMessageInjected {
+                        iteration: stats.iterations,
+                        count,
+                    });
+                }
+                if let (Some(ctx), Some(p)) = (persist.as_mut(), persistence) {
+                    ctx.record.messages.clone_from(&messages);
+                    p.store.checkpoint(&ctx.rid, &ctx.record).await?;
+                }
+                continue;
             }
 
             // Finish-recovery at the stop terminal: when the harness has
@@ -6375,6 +6476,23 @@ async fn run_loop_body(
                     } else {
                         stats.edit_file_calls_ok += 1;
                     }
+                }
+            }
+        }
+        if finish.is_none() {
+            let injected = config
+                .turn_inbox
+                .as_ref()
+                .map(TurnInbox::drain)
+                .unwrap_or_default();
+            if !injected.is_empty() {
+                let count = injected.len();
+                results.extend(injected.into_iter().map(UserBlock::Text));
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(EngineEvent::UserMessageInjected {
+                        iteration: stats.iterations,
+                        count,
+                    });
                 }
             }
         }
@@ -24303,6 +24421,165 @@ mod tests {
                 is_error: true,
                 ..
             } if call_id == "c1"
+        )));
+    }
+
+    #[tokio::test]
+    async fn turn_inbox_drains_after_tool_batch_into_same_user_message_and_emits_event() {
+        let inbox = super::TurnInbox::new();
+        inbox.push("stale");
+        inbox.clear();
+        assert!(inbox.drain().is_empty());
+
+        inbox.push("steered after tool");
+        let sink = Arc::new(RecordingEventSink::default());
+        let store: Arc<dyn RunStore> =
+            Arc::new(SqliteRunStore::open_in_memory().expect("in-memory"));
+        let backend = MockBackend::from_turns(vec![
+            turn_with(
+                vec![tool_call("c1", "echo", serde_json::json!({"x": 1}))],
+                StopReason::ToolUse,
+            ),
+            turn_with(
+                vec![ContentBlock::Text("Handled tool and steered".to_string())],
+                StopReason::EndTurn,
+            ),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register("echo", Arc::new(EchoTool));
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("initial prompt", 5)
+            .with_turn_inbox(inbox.clone())
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
+
+        let res = super::run_turn(
+            &backend,
+            &tools,
+            &ctx,
+            &config,
+            &Persistence {
+                store: Arc::clone(&store),
+                task_id: "inbox-tool".to_string(),
+                attempt_n: 1,
+                model_label: "mock".to_string(),
+                backend_settings: None,
+            },
+        )
+        .await
+        .expect("turn succeeds");
+        assert!(matches!(res.outcome, LoopOutcome::StoppedWithoutFinish));
+        assert_eq!(res.stats.iterations, 2);
+
+        let record = store
+            .load(&run_id("inbox-tool", 1))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            record.messages[2],
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "c1".to_string(),
+                        content: "{\"x\":1}".to_string(),
+                        is_error: false,
+                    },
+                    UserBlock::Text("steered after tool".to_string()),
+                ],
+            }
+        );
+
+        let events = sink.events.lock().expect("lock").clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::UserMessageInjected {
+                iteration: 1,
+                count: 1,
+            }
+        )));
+    }
+
+    #[derive(Debug)]
+    struct InjectOnFirstAssistantTurnSink {
+        inbox: super::TurnInbox,
+        events: std::sync::Mutex<Vec<super::EngineEvent>>,
+    }
+
+    impl super::EngineEventSink for InjectOnFirstAssistantTurnSink {
+        fn on_event(&self, event: super::EngineEvent) {
+            if matches!(
+                event,
+                super::EngineEvent::AssistantTurn { iteration: 1, .. }
+            ) {
+                self.inbox.push("wait one more thing");
+            }
+            self.events.lock().expect("lock").push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_inbox_drains_at_end_turn_race_window_and_continues_loop() {
+        let inbox = super::TurnInbox::new();
+        let sink = Arc::new(InjectOnFirstAssistantTurnSink {
+            inbox: inbox.clone(),
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let store: Arc<dyn RunStore> =
+            Arc::new(SqliteRunStore::open_in_memory().expect("in-memory"));
+        let backend = MockBackend::from_turns(vec![
+            turn_with(
+                vec![ContentBlock::Text("First reply".to_string())],
+                StopReason::EndTurn,
+            ),
+            turn_with(
+                vec![ContentBlock::Text("Second reply to steered".to_string())],
+                StopReason::EndTurn,
+            ),
+        ]);
+        let tools = ToolRegistry::new();
+        let ctx = ToolCtx::stub();
+        let config = RunConfig::new("hello", 5)
+            .with_turn_inbox(inbox)
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
+
+        let res = super::run_turn(
+            &backend,
+            &tools,
+            &ctx,
+            &config,
+            &Persistence {
+                store: Arc::clone(&store),
+                task_id: "inbox-endturn".to_string(),
+                attempt_n: 1,
+                model_label: "mock".to_string(),
+                backend_settings: None,
+            },
+        )
+        .await
+        .expect("turn succeeds");
+        assert!(matches!(res.outcome, LoopOutcome::StoppedWithoutFinish));
+        assert_eq!(res.stats.iterations, 2);
+
+        let record = store
+            .load(&run_id("inbox-endturn", 1))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(record.messages.len(), 4);
+        assert_eq!(
+            record.messages[2],
+            Message::User {
+                content: vec![UserBlock::Text("wait one more thing".to_string())],
+            }
+        );
+
+        let events = sink.events.lock().expect("lock").clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            super::EngineEvent::UserMessageInjected {
+                iteration: 1,
+                count: 1,
+            }
         )));
     }
 }
