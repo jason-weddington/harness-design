@@ -41,8 +41,16 @@
 //!   and its provenance (`"explicit"`/`"table"`/`"derived"`/`"clamped"`/`"fallback"`);
 //!   `null` for the no-persistence
 //!   [`crate::engine::run`] path — additive when it landed, and now simply
-//!   part of the v2 wire), `resume` (`true` for both [`crate::engine::ResumeMode::Crash`] and
-//!   [`crate::engine::ResumeMode::FreshContext`]), `tree_baseline` (the
+//!   part of the v2 wire), `resume` (true whenever the pass re-enters an
+//!   existing record (resume Crash/FreshContext, `resume_continue`, and
+//!   `run_turn` after the first turn)), `continuation` (a top-level key
+//!   present ONLY on a [`crate::engine::resume_continue`] pass, ABSENT on
+//!   every other entry point: an object with exactly `message` (the
+//!   caller's message verbatim), `prior_disposition` (the serialized
+//!   terminal [`crate::run_record::Disposition`] the run was woken from),
+//!   `assembly` (`"coalesced"` or `"new_user_message"`) and
+//!   `reconciled_tool_calls` (synthetic tool results crash-tail
+//!   reconciliation added, `0` when none)), `tree_baseline` (the
 //!   serialized [`crate::exec::TreeObservation`] the leg-3 precondition
 //!   compares against, with `porcelain` capped for rendering and its
 //!   untruncated `porcelain_chars` count alongside), `system` (the exact

@@ -684,6 +684,13 @@ pub struct RecoveryFacts {
 /// `Eq` is not derived because [`Event::ToolCallStarted`] carries
 /// [`serde_json::Value`] (which can hold floats); `PartialEq` is enough for
 /// the comparisons we want.
+///
+/// **Compatibility note:** the [`Event::Continuation`] variant was added
+/// together with [`crate::engine::resume_continue`]. Consumers with an
+/// exhaustive `match` over `Event` must add an arm when they bump their
+/// harness rev, and a store containing `Continuation` rows cannot be read by
+/// a harness built before that change (the unknown variant fails to
+/// deserialize).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// The harness called the model.
@@ -720,6 +727,30 @@ pub enum Event {
     BudgetTick { seq: u64, consumed: BudgetConsumed },
     /// The terminal disposition was written.
     DispositionSet { seq: u64, disposition: Disposition },
+    /// A finished run was woken with a new user message by
+    /// [`crate::engine::resume_continue`]. Appended exactly once per
+    /// `resume_continue` pass, AFTER crash-tail reconciliation (so any
+    /// synthetic [`Event::ToolCallResult`] precedes it) and AFTER the pre-loop
+    /// checkpoint that already holds the message.
+    ///
+    /// Added with `resume_continue`: consumers with exhaustive matches over
+    /// [`Event`] must add an arm when they bump their harness rev, and a store
+    /// containing `Continuation` rows cannot be read by an older harness.
+    Continuation {
+        seq: u64,
+        /// The caller's message, verbatim.
+        message: String,
+        /// The terminal disposition loaded from the store, before it was
+        /// cleared for this pass.
+        prior_disposition: Disposition,
+        /// How the message was placed in the history: exactly `"coalesced"`
+        /// (pushed as the last block of a trailing `Message::User`) or
+        /// `"new_user_message"` (a fresh `Message::User`).
+        assembly: String,
+        /// The number of synthetic tool results crash-tail reconciliation
+        /// added before the message (0 when the tail was clean).
+        reconciled_tool_calls: u32,
+    },
 }
 
 // =======================================================================
@@ -1071,6 +1102,17 @@ mod tests {
                     change: ChangeEvidence::default(),
                 },
             },
+            Event::Continuation {
+                seq: 7,
+                message: "AC4 unmet because ...".to_string(),
+                prior_disposition: Disposition::Done {
+                    summary: "task complete".to_string(),
+                    verification: Verification::NoChecksConfigured,
+                    change: ChangeEvidence::default(),
+                },
+                assembly: "new_user_message".to_string(),
+                reconciled_tool_calls: 0,
+            },
         ];
         for ev in &events {
             // Event has only PartialEq (Value blocks Eq); round_trip needs PartialEq.
@@ -1078,6 +1120,25 @@ mod tests {
             let back: Event = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(ev, &back);
         }
+    }
+
+    #[test]
+    fn continuation_event_serde_round_trip() {
+        let ev = Event::Continuation {
+            seq: 3,
+            message: String::new(),
+            prior_disposition: Disposition::Failed {
+                mode: FailureMode::BudgetExhausted,
+                summary: "out of tokens".to_string(),
+            },
+            assembly: "coalesced".to_string(),
+            reconciled_tool_calls: 1,
+        };
+        let json = serde_json::to_value(&ev).expect("serialize");
+        assert_eq!(json["Continuation"]["assembly"], "coalesced");
+        assert_eq!(json["Continuation"]["reconciled_tool_calls"], 1);
+        let back: Event = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(ev, back);
     }
 
     #[test]

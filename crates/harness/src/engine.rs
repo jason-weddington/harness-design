@@ -89,6 +89,15 @@
 //! on Ollama ever does) are implemented. The hard `max_iterations` cap and
 //! wall-clock cap are the two non-finish stopping conditions.
 //!
+//! ## Ways back into a stored run
+//!
+//! Three entry points re-enter an existing [`RunRecord`]:
+//! [`resume`] with [`ResumeMode::Crash`] (an interrupted, non-terminal run),
+//! [`resume`] with [`ResumeMode::FreshContext`] (a new attempt from a fresh
+//! task seed), and [`resume_continue`] (wake a run that already reached a
+//! terminal disposition with a new user message, under the same run id).
+//! [`run_turn`] separately drives conversational `EndTurn` sessions.
+//!
 //! ## Loop shape
 //!
 //! 1. Render the system prompt via [`prompt::render_system_prompt`] and the
@@ -926,6 +935,11 @@ pub fn run_id(task_id: &str, attempt_n: u32) -> String {
 /// interruption.
 ///
 /// This is a **runtime call argument**, never persisted.
+///
+/// Both modes are for re-entering a run; a run that already reached a
+/// TERMINAL disposition is woken with a new user message by the third way
+/// back in, [`resume_continue`], which is a separate function rather than a
+/// variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeMode {
     /// **D6 — Crash**: reload `messages` from the last checkpoint and
@@ -944,14 +958,38 @@ pub enum ResumeMode {
     FreshContext,
 }
 
-/// Errors surfaced by [`resume`].
+/// Errors surfaced by [`resume`] and [`resume_continue`].
+///
+/// **Compatibility note:** [`Self::NotTerminal`] and
+/// [`Self::MalformedHistory`] were added together with [`resume_continue`];
+/// consumers with an exhaustive `match` over `ResumeError` must add arms when
+/// they bump their harness rev.
 #[derive(Debug)]
 pub enum ResumeError {
-    /// No checkpoint exists for the requested `run_id`. [`resume`] returns
-    /// this immediately — no [`model::ModelBackend::turn`] call is made.
+    /// No checkpoint exists for the requested `run_id`. [`resume`] and
+    /// [`resume_continue`] return this immediately — no
+    /// [`model::ModelBackend::turn`] call is made.
     UnknownRunId(String),
     /// A store load, append, or checkpoint operation failed.
     Store(StoreError),
+    /// [`resume_continue`] was called on a run whose record carries no
+    /// terminal disposition (an interrupted run, or a conversational
+    /// [`StopPolicy::EndTurn`] session). Carries the `run_id`. Returned before
+    /// any store write and before any backend call. Added with
+    /// [`resume_continue`].
+    NotTerminal(String),
+    /// [`resume_continue`] assembled a history that violates strict
+    /// User/Assistant alternation (two adjacent messages with the same role,
+    /// or a history not ending in a `Message::User`). `index` is the offending
+    /// message's position in the assembled history. Fails closed: no backend
+    /// call, no checkpoint and no event are written. Added with
+    /// [`resume_continue`].
+    MalformedHistory {
+        /// The run whose history is malformed.
+        run_id: String,
+        /// Position of the offending message in the assembled history.
+        index: usize,
+    },
 }
 
 impl std::fmt::Display for ResumeError {
@@ -959,6 +997,15 @@ impl std::fmt::Display for ResumeError {
         match self {
             Self::UnknownRunId(id) => write!(f, "no checkpoint found for run_id {id:?}"),
             Self::Store(e) => write!(f, "store error: {e}"),
+            Self::NotTerminal(id) => write!(
+                f,
+                "run {id:?} has no terminal disposition; use ResumeMode::Crash for an \
+                 interrupted run or run_turn for an EndTurn session"
+            ),
+            Self::MalformedHistory { run_id, index } => write!(
+                f,
+                "run {run_id:?} history violates User/Assistant alternation at message {index}"
+            ),
         }
     }
 }
@@ -966,7 +1013,7 @@ impl std::fmt::Display for ResumeError {
 impl std::error::Error for ResumeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnknownRunId(_) => None,
+            Self::UnknownRunId(_) | Self::NotTerminal(_) | Self::MalformedHistory { .. } => None,
             Self::Store(e) => Some(e),
         }
     }
@@ -2821,6 +2868,7 @@ pub async fn run(
         BudgetConsumed::default(),
         None,
         None,
+        None,
     )
     .await
     .expect("no-persistence run cannot produce a StoreError");
@@ -2932,6 +2980,7 @@ pub async fn run_persisted(
         &mut stats,
         initial_messages,
         BudgetConsumed::default(),
+        None,
         None,
         None,
     )
@@ -3077,6 +3126,7 @@ pub async fn run_turn(
         initial_consumed,
         override_persist,
         None,
+        None,
     )
     .await?;
     stats.wall_clock = start.elapsed();
@@ -3106,6 +3156,10 @@ pub async fn run_turn(
 /// uses the provided [`RunPersist`] directly — used by [`resume`] to inject
 /// a pre-loaded (and possibly reconciled) record.
 ///
+/// `continuation` is `Some` only on a [`resume_continue`] pass; it adds the
+/// top-level `continuation` key to the `run_start` transcript event and is
+/// otherwise inert.
+///
 /// When `persistence` is `Some`, the loop appends events and writes
 /// checkpoints per the durability contract documented on [`run_persisted`].
 /// When `persistence` is `None`, no store calls are made and the function
@@ -3128,6 +3182,7 @@ async fn run_loop_impl(
     initial_consumed: BudgetConsumed,
     override_persist: Option<RunPersist>,
     baseline_override: Option<TreeObservation>,
+    continuation: Option<&ContinuationInfo>,
 ) -> Result<LoopOutcome, StoreError> {
     let mut writer = TranscriptWriter::open(config.transcript.as_ref());
     // Mirrors `run_loop_body`'s own rid derivation (override first, else
@@ -3149,6 +3204,7 @@ async fn run_loop_impl(
         initial_consumed,
         override_persist,
         baseline_override,
+        continuation,
         &mut writer,
         &mut belief,
     )
@@ -4762,6 +4818,7 @@ async fn run_loop_body(
     initial_consumed: BudgetConsumed,
     override_persist: Option<RunPersist>,
     baseline_override: Option<TreeObservation>,
+    continuation: Option<&ContinuationInfo>,
     writer: &mut TranscriptWriter,
     belief: &mut BeliefCheckState,
 ) -> Result<LoopOutcome, StoreError> {
@@ -4952,53 +5009,57 @@ async fn run_loop_body(
     // is known and before the first iteration. All of `system`/`tool_schemas`/
     // `messages` are only serialized when the writer is enabled.
     if writer.is_enabled() {
-        writer.emit(
-            "run_start",
-            json!({
-                "transcript_version": crate::transcript::TRANSCRIPT_VERSION,
-                "harness_version": env!("CARGO_PKG_VERSION"),
-                "label": config.transcript.as_ref().map(|t| t.label.clone()),
-                "run_id": persist.as_ref().map(|p| p.rid.clone()),
-                // The SAME value stamped on the [`RunRecord`] (single source)
-                // — `null` for the non-persisted `engine::run` path.
-                "backend_settings": persist
-                    .as_ref()
-                    .and_then(|p| p.record.backend_settings.as_ref())
-                    .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
-                "resume": is_resume,
-                "tree_baseline": render_tree_observation(&tree_baseline),
-                "tree_baseline_duration_ms": tree_baseline_duration_ms,
-                "system": system,
-                "tools": Value::Array(tool_schemas.clone()),
-                "messages": serde_json::to_value(&messages).unwrap_or(Value::Null),
-                "config": {
-                    "max_iterations": config.max_iterations,
-                    "max_tokens": opening_cap_resolution.max_tokens,
-                    "max_tokens_source": opening_cap_resolution.source.as_str(),
-                    "mode": if answer_mode { "answer" } else { "build" },
-                    "change_observer": config.change_observer.label(),
-                    "checks": config.checks.as_ref().map(ChecksRunner::command_display),
-                    "answer_schema": config.answer_schema.as_ref().map(AnswerSchema::source),
-                    "wall_clock_secs": config.wall_clock_secs,
-                    "token_budget": config.token_budget,
-                    "static_tree_k": config.static_tree_k,
-                    "max_nudges": config.max_nudges,
-                    "max_retries": config.max_retries,
-                    // The armed hung-call guard in THIS binary (a fired turn
-                    // shows up as a `backend_error` with
-                    // "transient backend failure (Timeout;" and
-                    // `latency_ms` ≈ this value × 1000) — telemetry, not a
-                    // knob: distinguishing an armed-and-untriggered binary
-                    // from a pre-change one, next to `compact_threshold_pct`.
-                    "chat_read_timeout_secs": model::CHAT_READ_TIMEOUT.as_secs(),
-                    // The RESOLVED compaction threshold in force for the run
-                    // (0 = disabled) — what an A/B experiment reads to prove
-                    // the two arms really differ.
-                    "compact_threshold_pct": config.compact_threshold_pct,
-                    "memory_mode": config.memory_mode.as_str(),
-                },
-            }),
-        );
+        let mut run_start = json!({
+            "transcript_version": crate::transcript::TRANSCRIPT_VERSION,
+            "harness_version": env!("CARGO_PKG_VERSION"),
+            "label": config.transcript.as_ref().map(|t| t.label.clone()),
+            "run_id": persist.as_ref().map(|p| p.rid.clone()),
+            // The SAME value stamped on the [`RunRecord`] (single source)
+            // — `null` for the non-persisted `engine::run` path.
+            "backend_settings": persist
+                .as_ref()
+                .and_then(|p| p.record.backend_settings.as_ref())
+                .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
+            "resume": is_resume,
+            "tree_baseline": render_tree_observation(&tree_baseline),
+            "tree_baseline_duration_ms": tree_baseline_duration_ms,
+            "system": system,
+            "tools": Value::Array(tool_schemas.clone()),
+            "messages": serde_json::to_value(&messages).unwrap_or(Value::Null),
+            "config": {
+                "max_iterations": config.max_iterations,
+                "max_tokens": opening_cap_resolution.max_tokens,
+                "max_tokens_source": opening_cap_resolution.source.as_str(),
+                "mode": if answer_mode { "answer" } else { "build" },
+                "change_observer": config.change_observer.label(),
+                "checks": config.checks.as_ref().map(ChecksRunner::command_display),
+                "answer_schema": config.answer_schema.as_ref().map(AnswerSchema::source),
+                "wall_clock_secs": config.wall_clock_secs,
+                "token_budget": config.token_budget,
+                "static_tree_k": config.static_tree_k,
+                "max_nudges": config.max_nudges,
+                "max_retries": config.max_retries,
+                // The armed hung-call guard in THIS binary (a fired turn
+                // shows up as a `backend_error` with
+                // "transient backend failure (Timeout;" and
+                // `latency_ms` ≈ this value × 1000) — telemetry, not a
+                // knob: distinguishing an armed-and-untriggered binary
+                // from a pre-change one, next to `compact_threshold_pct`.
+                "chat_read_timeout_secs": model::CHAT_READ_TIMEOUT.as_secs(),
+                // The RESOLVED compaction threshold in force for the run
+                // (0 = disabled) — what an A/B experiment reads to prove
+                // the two arms really differ.
+                "compact_threshold_pct": config.compact_threshold_pct,
+                "memory_mode": config.memory_mode.as_str(),
+            },
+        });
+        // `continuation` — a top-level sibling of `resume`, present ONLY on a
+        // `resume_continue` pass. Every other entry point leaves the key
+        // absent, so their `run_start` stays byte-identical.
+        if let (Some(c), Some(obj)) = (continuation, run_start.as_object_mut()) {
+            obj.insert("continuation".to_string(), c.to_json());
+        }
+        writer.emit("run_start", run_start);
         if let Some(m) = &memory_run {
             writer.emit("memory_slice", m.slice_event.clone());
         }
@@ -6976,7 +7037,9 @@ pub async fn reconcile_crash_tail(
 /// [`ResumeError::UnknownRunId`] immediately — no [`model::ModelBackend::turn`]
 /// call is made.
 ///
-/// See [`ResumeMode`] for the two resumption strategies (D6/D7).
+/// See [`ResumeMode`] for the two resumption strategies (D6/D7). A run that
+/// already reached a TERMINAL disposition is woken with a new user message by
+/// the third way back into a run, [`resume_continue`].
 ///
 /// The system and task prompts are **RE-RENDERED** from `config + tools` (not
 /// read from the record — D9 byte-identity invariant).
@@ -6984,9 +7047,6 @@ pub async fn reconcile_crash_tail(
 /// **Budget carry-over (0.3.0):** `budgets.consumed` accumulates across
 /// resume in the [`RunRecord`], but remaining-budget enforcement is deferred
 /// to 0.4.0. No enforcement logic is added here.
-// One line over the pedantic cap: the exhaustive `RunStats` literal the
-// compaction counters forced past 100 — splitting it would buy nothing.
-#[allow(clippy::too_many_lines)]
 pub async fn resume(
     backend: &impl model::ModelBackend,
     tools: &ToolRegistry,
@@ -6995,6 +7055,214 @@ pub async fn resume(
     store: Arc<dyn RunStore>,
     run_id_arg: &str,
     mode: ResumeMode,
+) -> Result<RunResult, ResumeError> {
+    let kind = match mode {
+        ResumeMode::Crash => ResumeKind::Crash,
+        ResumeMode::FreshContext => ResumeKind::FreshContext,
+    };
+    resume_impl(backend, tools, ctx, config, store, run_id_arg, kind).await
+}
+
+/// Wake a run that already reached a TERMINAL disposition with a new user
+/// message, continuing its own conversation under the SAME `run_id`.
+///
+/// This is the third way back into a run, next to [`resume`]:
+///
+/// - [`ResumeMode::Crash`] is for NON-terminal, interrupted runs (the record
+///   has no disposition because the process died mid-loop).
+/// - [`run_turn`] is for conversational [`StopPolicy::EndTurn`] sessions: its
+///   run id is derived from `task_id`/`attempt_n`, and it emits no
+///   [`Event::Continuation`].
+/// - `resume_continue` is for TERMINAL [`StopPolicy::RequireFinish`] runs
+///   (`Done`, `AlreadySatisfied`, `Answer`, `Blocked`, `Failed` — every
+///   terminal disposition is continuable): it keeps `run_id` verbatim and
+///   emits one [`Event::Continuation`] per pass.
+///
+/// # Order of operations
+///
+/// 1. `store.load(run_id)`; no record → [`ResumeError::UnknownRunId`].
+/// 2. No terminal disposition → [`ResumeError::NotTerminal`], before ANY
+///    store write (crash-tail reconciliation is not run).
+/// 3. [`reconcile_crash_tail`] (may append synthetic [`Event::ToolCallResult`]
+///    events for a dangling tool call).
+/// 4. `message` is appended verbatim as a [`UserBlock::Text`] — no `# Task`
+///    wrapper, no trimming, an empty string is accepted. If the reconciled
+///    history ends in a [`Message::User`] the block is pushed as that
+///    message's LAST block (`"coalesced"`); otherwise a new `Message::User`
+///    is pushed (`"new_user_message"`).
+/// 5. Strict User/Assistant alternation is checked; a violation returns
+///    [`ResumeError::MalformedHistory`] with no backend call and no write.
+/// 6. The record is checkpointed with `disposition = None`,
+///    `recovery_facts = None` and the assembled `messages`; everything else
+///    (task, project config, durable facts, budgets — including
+///    `budgets.limits`, which is NOT rewritten — phase, backend settings,
+///    compaction facts) is preserved.
+/// 7. [`Event::Continuation`] is appended. The checkpoint precedes it, so a
+///    crash in between leaves a record that already holds the message and
+///    never an event claiming delivery of a message the record lacks.
+/// 8. The engine loop runs under the same `run_id` (`attempt_n` unchanged).
+///
+/// # Config, prompts and budgets
+///
+/// `config` must be the run's ORIGINAL config: the system prompt and tool
+/// schemas are re-rendered from it exactly as [`resume`] does (D9), and
+/// `config.task` only seeds memory — it is never re-sent as a message; the
+/// only new user text is `message`. `config.stop_policy` is honoured as
+/// passed: under [`StopPolicy::EndTurn`] a clean turn leaves the run
+/// non-terminal, so a further `resume_continue` returns
+/// [`ResumeError::NotTerminal`].
+///
+/// `budgets.consumed` carries forward (token accounting is cumulative);
+/// `max_iterations`, `token_budget` and `wall_clock_secs` come from `config`
+/// and the iteration and wall-clock counters start at zero. A run that ended
+/// `Failed { mode: BudgetExhausted }` breaches again before any model turn
+/// unless the caller raises `config.token_budget` when waking it. The tree
+/// baseline is `Unobservable`, as for [`resume`].
+///
+/// The backend identity is carried from the record: every
+/// [`Event::ModelCall`] on this pass is stamped with the record's
+/// `backend_settings.model_label()`, and the settings are NOT refreshed
+/// (unlike [`run_turn`]). A caller changing backend must not use
+/// `resume_continue`.
+///
+/// # Keeping the run wakeable
+///
+/// The library takes the store from the caller, so per-run keying is the
+/// caller's choice. To wake a run later the caller must retain that run's
+/// [`RunStore`] (the sqlite file, talos `--run-store`), its offload dir
+/// (talos `--offload-dir`) and its workspace, and must not reuse them for
+/// another run. The talos CLI default state dir is
+/// `${XDG_STATE_HOME:-~/.local/state}/talos/<task-id>/{run.sqlite,offload}`,
+/// so a later run with the same `--task-id` shares and overwrites it: callers
+/// who park runs must pass a distinct `--run-store` + `--offload-dir` (or a
+/// distinct `--task-id`) per run. The talos CLI also prunes that default
+/// state dir when `TALOS_STATE_RETENTION_DAYS` is set, so a parked run must
+/// live outside it or retention must be unset.
+///
+/// Concurrent wakes of the same `run_id` are not locked against; callers
+/// serialize wakes.
+///
+/// # Errors
+///
+/// [`ResumeError::UnknownRunId`], [`ResumeError::NotTerminal`],
+/// [`ResumeError::MalformedHistory`], or [`ResumeError::Store`] for any store
+/// failure (including one mid-loop).
+pub async fn resume_continue(
+    backend: &impl model::ModelBackend,
+    tools: &ToolRegistry,
+    ctx: &ToolCtx,
+    config: &RunConfig,
+    store: Arc<dyn RunStore>,
+    run_id: &str,
+    message: &str,
+) -> Result<RunResult, ResumeError> {
+    resume_impl(
+        backend,
+        tools,
+        ctx,
+        config,
+        store,
+        run_id,
+        ResumeKind::Continue { message },
+    )
+    .await
+}
+
+/// The private union of the ways back into a stored run: the two public
+/// [`ResumeMode`]s plus [`resume_continue`]. Kept private so `ResumeMode`
+/// keeps its `Copy` derive set and no public variant.
+#[derive(Debug, Clone, Copy)]
+enum ResumeKind<'a> {
+    Crash,
+    FreshContext,
+    Continue { message: &'a str },
+}
+
+/// What a [`resume_continue`] pass records about itself — the payload of
+/// [`Event::Continuation`] and of the `run_start.continuation` transcript
+/// key.
+#[derive(Debug, Clone)]
+struct ContinuationInfo {
+    message: String,
+    prior_disposition: Disposition,
+    assembly: &'static str,
+    reconciled_tool_calls: u32,
+}
+
+impl ContinuationInfo {
+    fn to_json(&self) -> Value {
+        json!({
+            "message": self.message,
+            "prior_disposition": serde_json::to_value(&self.prior_disposition)
+                .unwrap_or(Value::Null),
+            "assembly": self.assembly,
+            "reconciled_tool_calls": self.reconciled_tool_calls,
+        })
+    }
+
+    fn to_event(&self) -> Event {
+        Event::Continuation {
+            seq: 0,
+            message: self.message.clone(),
+            prior_disposition: self.prior_disposition.clone(),
+            assembly: self.assembly.to_string(),
+            reconciled_tool_calls: self.reconciled_tool_calls,
+        }
+    }
+}
+
+/// The first position at which `messages` breaks strict User/Assistant
+/// alternation: the second of two adjacent same-role messages, or — when the
+/// history does not end in a `Message::User` — the last index. `None` when
+/// the history is well-formed (an empty history is never produced by
+/// [`resume_continue`], which always appends the message).
+fn alternation_violation(messages: &[Message]) -> Option<usize> {
+    let same_role = |a: &Message, b: &Message| {
+        matches!(
+            (a, b),
+            (Message::User { .. }, Message::User { .. })
+                | (Message::Assistant { .. }, Message::Assistant { .. })
+        )
+    };
+    if let Some(i) = messages.windows(2).position(|w| same_role(&w[0], &w[1])) {
+        return Some(i + 1);
+    }
+    match messages.last() {
+        Some(Message::Assistant { .. }) => Some(messages.len() - 1),
+        _ => None,
+    }
+}
+
+/// The number of synthetic `"interrupted by host restart"` results that
+/// [`reconcile_crash_tail`] added: zero when it returned the record's
+/// messages unchanged, else the error results in its appended batch.
+fn count_synthetic_results(record: &RunRecord, reconciled: &[Message]) -> u32 {
+    let n = match reconciled.last() {
+        Some(Message::User { content }) if reconciled.len() > record.messages.len() => content
+            .iter()
+            .filter(|b| {
+                matches!(b, UserBlock::ToolResult { is_error: true, content, .. }
+                    if content == "interrupted by host restart")
+            })
+            .count(),
+        _ => 0,
+    };
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The shared body of [`resume`] and [`resume_continue`]: one `RunStats`
+/// literal, one `run_loop_impl` call, one `Unobservable` baseline.
+// One line over the pedantic cap: the exhaustive `RunStats` literal the
+// compaction counters forced past 100 — splitting it would buy nothing.
+#[allow(clippy::too_many_lines)]
+async fn resume_impl(
+    backend: &impl model::ModelBackend,
+    tools: &ToolRegistry,
+    ctx: &ToolCtx,
+    config: &RunConfig,
+    store: Arc<dyn RunStore>,
+    run_id_arg: &str,
+    kind: ResumeKind<'_>,
 ) -> Result<RunResult, ResumeError> {
     let start = Instant::now();
     let mut stats = RunStats {
@@ -7069,8 +7337,14 @@ pub async fn resume(
     // Budget carry-over: accounting-only in 0.3.0.
     let initial_consumed = record.budgets.consumed;
 
-    let (initial_messages, pre_persist) = match mode {
-        ResumeMode::Crash => {
+    // Backend identity for the in-loop `ModelCall` stamps: carried from the
+    // record on a continue pass; empty for Crash/FreshContext (unchanged).
+    let mut model_label = String::new();
+    let mut backend_settings = None;
+    let mut continuation: Option<ContinuationInfo> = None;
+
+    let (initial_messages, pre_persist) = match kind {
+        ResumeKind::Crash => {
             // D6: reconcile log tail, continue under the same run_id.
             let messages = reconcile_crash_tail(&record, &store, run_id_arg)
                 .await
@@ -7085,7 +7359,7 @@ pub async fn resume(
             };
             (messages, pre)
         }
-        ResumeMode::FreshContext => {
+        ResumeKind::FreshContext => {
             // D7: drop messages, fresh task seed, new run_id = task_id:(attempt_n+1).
             let task_message = prompt::render_task_prompt(&config.task);
             let messages = vec![Message::User {
@@ -7108,6 +7382,61 @@ pub async fn resume(
             };
             (messages, pre)
         }
+        ResumeKind::Continue { message } => {
+            // Refuse a non-terminal run BEFORE any store write.
+            let Some(prior_disposition) = record.disposition.clone() else {
+                return Err(ResumeError::NotTerminal(run_id_arg.to_string()));
+            };
+            let mut messages = reconcile_crash_tail(&record, &store, run_id_arg)
+                .await
+                .map_err(ResumeError::Store)?;
+            let reconciled_tool_calls = count_synthetic_results(&record, &messages);
+            let assembly = if let Some(Message::User { content }) = messages.last_mut() {
+                content.push(UserBlock::Text(message.to_string()));
+                "coalesced"
+            } else {
+                messages.push(Message::User {
+                    content: vec![UserBlock::Text(message.to_string())],
+                });
+                "new_user_message"
+            };
+            if let Some(index) = alternation_violation(&messages) {
+                return Err(ResumeError::MalformedHistory {
+                    run_id: run_id_arg.to_string(),
+                    index,
+                });
+            }
+            let mut updated = record;
+            updated.disposition = None;
+            updated.recovery_facts = None;
+            updated.messages.clone_from(&messages);
+            store
+                .checkpoint(run_id_arg, &updated)
+                .await
+                .map_err(ResumeError::Store)?;
+            let info = ContinuationInfo {
+                message: message.to_string(),
+                prior_disposition,
+                assembly,
+                reconciled_tool_calls,
+            };
+            store
+                .append_event(run_id_arg, info.to_event())
+                .await
+                .map_err(ResumeError::Store)?;
+            model_label = updated
+                .backend_settings
+                .as_ref()
+                .map(BackendSettings::model_label)
+                .unwrap_or_default();
+            backend_settings.clone_from(&updated.backend_settings);
+            continuation = Some(info);
+            let pre = RunPersist {
+                rid: run_id_arg.to_string(),
+                record: updated,
+            };
+            (messages, pre)
+        }
     };
 
     // Build a Persistence solely for store access inside run_loop_impl.
@@ -7118,8 +7447,8 @@ pub async fn resume(
         store,
         task_id: String::new(),
         attempt_n: 0,
-        model_label: String::new(),
-        backend_settings: None,
+        model_label,
+        backend_settings,
     };
 
     let outcome = run_loop_impl(
@@ -7141,6 +7470,7 @@ pub async fn resume(
         Some(TreeObservation::Unobservable {
             reason: "resumed run — the pre-crash starting tree is unavailable".to_string(),
         }),
+        continuation.as_ref(),
     )
     .await
     .map_err(ResumeError::Store)?;
@@ -7259,6 +7589,7 @@ mod tests {
                 Event::PhaseTransition { .. } => "PhaseTransition",
                 Event::BudgetTick { .. } => "BudgetTick",
                 Event::DispositionSet { .. } => "DispositionSet",
+                Event::Continuation { .. } => "Continuation",
             };
             self.calls
                 .lock()
@@ -11660,6 +11991,12 @@ mod tests {
             "synthetic ToolCallResult(is_error=true, summary='interrupted by host restart') \
              must be in the event log; events: {events:?}"
         );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Continuation { .. })),
+            "a Crash resume must never append a Continuation event"
+        );
     }
 
     // AC-6: FreshContext drops messages and carries budgets.consumed forward.
@@ -12495,7 +12832,8 @@ mod tests {
                     }
                     Event::PhaseTransition { .. }
                     | Event::BudgetTick { .. }
-                    | Event::DispositionSet { .. } => {}
+                    | Event::DispositionSet { .. }
+                    | Event::Continuation { .. } => {}
                 }
             }
             assert!(
@@ -12546,7 +12884,8 @@ mod tests {
                 | Event::ToolCallResult { seq, .. }
                 | Event::PhaseTransition { seq, .. }
                 | Event::BudgetTick { seq, .. }
-                | Event::DispositionSet { seq, .. } => *seq,
+                | Event::DispositionSet { seq, .. }
+                | Event::Continuation { seq, .. } => *seq,
             })
             .collect();
 
@@ -14876,6 +15215,24 @@ mod tests {
             src.to_string().contains("mutex was poisoned"),
             "source() must expose the underlying StoreError, got {src}",
         );
+
+        let not_terminal = ResumeError::NotTerminal("t:0".to_string());
+        assert_eq!(
+            not_terminal.to_string(),
+            "run \"t:0\" has no terminal disposition; use ResumeMode::Crash for an \
+             interrupted run or run_turn for an EndTurn session",
+        );
+        assert!(std::error::Error::source(&not_terminal).is_none());
+
+        let malformed = ResumeError::MalformedHistory {
+            run_id: "t:0".to_string(),
+            index: 3,
+        };
+        assert_eq!(
+            malformed.to_string(),
+            "run \"t:0\" history violates User/Assistant alternation at message 3",
+        );
+        assert!(std::error::Error::source(&malformed).is_none());
     }
 
     #[test]
@@ -24581,5 +24938,850 @@ mod tests {
                 count: 1,
             }
         )));
+    }
+
+    // =====================================================================
+    // resume_continue — wake a terminal run with a new user message
+    // =====================================================================
+
+    mod resume_continue_tests {
+        use super::super::{StopPolicy, alternation_violation, resume_continue};
+        use super::*;
+        use crate::memory::MemoryMode;
+
+        const RID: &str = "wake-task:1";
+
+        fn done_disposition() -> Disposition {
+            Disposition::Done {
+                summary: "shipped".to_string(),
+                verification: Verification::NoChecksConfigured,
+                change: ChangeEvidence::default(),
+            }
+        }
+
+        fn blocked_disposition() -> Disposition {
+            Disposition::Blocked {
+                decision_needed: "which branch?".to_string(),
+            }
+        }
+
+        fn user_text(t: &str) -> Message {
+            Message::User {
+                content: vec![UserBlock::Text(t.to_string())],
+            }
+        }
+
+        fn assistant_text(t: &str) -> Message {
+            Message::Assistant {
+                content: vec![ContentBlock::Text(t.to_string())],
+            }
+        }
+
+        /// A terminal record whose history ends in an Assistant turn with no
+        /// tool calls — the `"new_user_message"` assembly shape.
+        fn terminal_record(disposition: Disposition) -> RunRecord {
+            let mut r = make_minimal_record("wake-task", 1);
+            r.disposition = Some(disposition);
+            r.messages = vec![user_text("original task"), assistant_text("done")];
+            r
+        }
+
+        async fn seed(record: &RunRecord) -> Arc<dyn RunStore> {
+            let store: Arc<dyn RunStore> =
+                Arc::new(SqliteRunStore::open_in_memory().expect("open"));
+            store.checkpoint(RID, record).await.expect("checkpoint");
+            store
+        }
+
+        fn finish_done_backend() -> MockBackend {
+            MockBackend::from_turns(vec![finish_call(
+                "c-fin",
+                serde_json::json!({ "disposition": "done", "summary": "ok again" }),
+            )])
+        }
+
+        fn continuations(events: &[Event]) -> Vec<&Event> {
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Continuation { .. }))
+                .collect()
+        }
+
+        async fn load(store: &Arc<dyn RunStore>, rid: &str) -> RunRecord {
+            store.load(rid).await.expect("load").expect("present")
+        }
+
+        #[tokio::test]
+        async fn resume_continue_unknown_run_id_returns_error_without_backend_calls() {
+            let backend = finish_done_backend();
+            let store: Arc<dyn RunStore> =
+                Arc::new(SqliteRunStore::open_in_memory().expect("open"));
+            let err = resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                store,
+                "nope:0",
+                "wake",
+            )
+            .await
+            .expect_err("unknown id");
+            assert!(matches!(&err, ResumeError::UnknownRunId(id) if id == "nope:0"));
+            assert_eq!(backend.calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn resume_continue_non_terminal_refuses_before_any_store_write() {
+            // A NON-terminal record with a dangling tail: reconcile WOULD
+            // append a synthetic result if it ran.
+            let mut record = make_minimal_record("wake-task", 1);
+            record.messages = vec![
+                user_text("original task"),
+                Message::Assistant {
+                    content: vec![tool_call("c1", "echo", serde_json::json!({}))],
+                },
+            ];
+            let store = seed(&record).await;
+            store
+                .append_event(
+                    RID,
+                    Event::ModelCall {
+                        seq: 0,
+                        model: "m".to_string(),
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                    },
+                )
+                .await
+                .expect("append");
+            store
+                .append_event(
+                    RID,
+                    Event::ToolCallStarted {
+                        seq: 0,
+                        name: "echo".to_string(),
+                        args: serde_json::json!({}),
+                        call_id: "c1".to_string(),
+                    },
+                )
+                .await
+                .expect("append");
+            let before = store.list_events(RID).await.expect("list").len();
+
+            let backend = finish_done_backend();
+            let err = resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "wake",
+            )
+            .await
+            .expect_err("non-terminal");
+            assert!(matches!(&err, ResumeError::NotTerminal(id) if id == RID));
+            assert_eq!(backend.calls(), 0);
+            assert_eq!(
+                store.list_events(RID).await.expect("list").len(),
+                before,
+                "reconcile must not have run"
+            );
+            assert_eq!(load(&store, RID).await, record, "record untouched");
+        }
+
+        /// A store that fails exactly the `Continuation` append.
+        struct FailContinuationStore {
+            inner: SqliteRunStore,
+        }
+
+        #[async_trait]
+        impl RunStore for FailContinuationStore {
+            async fn load(&self, rid: &str) -> Result<Option<RunRecord>, StoreError> {
+                self.inner.load(rid).await
+            }
+            async fn append_event(&self, rid: &str, event: Event) -> Result<u64, StoreError> {
+                if matches!(event, Event::Continuation { .. }) {
+                    return Err(StoreError::LockPoisoned);
+                }
+                self.inner.append_event(rid, event).await
+            }
+            async fn checkpoint(&self, rid: &str, record: &RunRecord) -> Result<(), StoreError> {
+                self.inner.checkpoint(rid, record).await
+            }
+            async fn list_events(&self, rid: &str) -> Result<Vec<Event>, StoreError> {
+                self.inner.list_events(rid).await
+            }
+        }
+
+        #[tokio::test]
+        async fn resume_continue_checkpoints_message_before_continuation_event() {
+            let mut record = terminal_record(Disposition::Failed {
+                mode: FailureMode::FinishDiscipline,
+                summary: "s".to_string(),
+            });
+            record.recovery_facts = Some(crate::run_record::RecoveryFacts {
+                gates_green_at_exit: true,
+                tree_dirty: true,
+                nudge_statuses: vec!["x".to_string()],
+            });
+            record.durable_facts.findings = vec!["kept".to_string()];
+            record.budgets.consumed.tokens = 77;
+            record.budgets.limits.tokens = 12_345;
+            record.phase = Phase::Orient;
+            let store: Arc<dyn RunStore> = Arc::new(FailContinuationStore {
+                inner: SqliteRunStore::open_in_memory().expect("open"),
+            });
+            store.checkpoint(RID, &record).await.expect("checkpoint");
+
+            let backend = finish_done_backend();
+            let err = resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5).with_token_budget(1_000),
+                Arc::clone(&store),
+                RID,
+                "the message",
+            )
+            .await
+            .expect_err("append fails");
+            assert!(matches!(err, ResumeError::Store(StoreError::LockPoisoned)));
+            assert_eq!(backend.calls(), 0);
+
+            let stored = load(&store, RID).await;
+            assert_eq!(stored.disposition, None);
+            assert_eq!(stored.recovery_facts, None);
+            assert_eq!(
+                stored.messages.last(),
+                Some(&user_text("the message")),
+                "the checkpoint already holds the message"
+            );
+            // Everything else is preserved at the pre-loop checkpoint.
+            assert_eq!(stored.task, record.task);
+            assert_eq!(stored.project_config, record.project_config);
+            assert_eq!(stored.durable_facts, record.durable_facts);
+            assert_eq!(stored.budgets, record.budgets);
+            assert_eq!(stored.phase, record.phase);
+            assert_eq!(stored.backend_settings, record.backend_settings);
+            assert_eq!(stored.compaction_facts, record.compaction_facts);
+            assert_eq!(stored.attempt_n, record.attempt_n);
+        }
+
+        #[tokio::test]
+        async fn resume_continue_accepts_every_terminal_disposition() {
+            let verification = Verification::NoChecksConfigured;
+            let cases = vec![
+                done_disposition(),
+                Disposition::AlreadySatisfied {
+                    reason: "already there".to_string(),
+                    verification: verification.clone(),
+                    change: ChangeEvidence::default(),
+                },
+                Disposition::Answer {
+                    result: serde_json::json!({ "a": 1 }),
+                    verification,
+                    change: ChangeEvidence::default(),
+                },
+                blocked_disposition(),
+                Disposition::Failed {
+                    mode: FailureMode::BudgetExhausted,
+                    summary: "token budget exhausted".to_string(),
+                },
+            ];
+            for disposition in cases {
+                let mut record = terminal_record(disposition.clone());
+                record.budgets.consumed.tokens = 500;
+                let store = seed(&record).await;
+                let backend = finish_done_backend();
+                let result = resume_continue(
+                    &backend,
+                    &registry_with_finish_and_echo(),
+                    &ToolCtx::stub(),
+                    &RunConfig::new("task", 5).with_token_budget(1_000_000),
+                    Arc::clone(&store),
+                    RID,
+                    "wake",
+                )
+                .await;
+                assert!(result.is_ok(), "{disposition:?}: {result:?}");
+                assert!(backend.calls() >= 1, "{disposition:?} drew no turn");
+                let events = store.list_events(RID).await.expect("list");
+                assert!(matches!(
+                    continuations(&events)[0],
+                    Event::Continuation { prior_disposition, .. } if *prior_disposition == disposition
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn resume_continue_coalesces_into_trailing_user_tool_results() {
+            // (a) a clean Done record ending in the User tool-results batch.
+            let mut record = make_minimal_record("wake-task", 1);
+            record.disposition = Some(done_disposition());
+            record.messages = vec![
+                user_text("original task"),
+                Message::Assistant {
+                    content: vec![tool_call("c-e", "echo", serde_json::json!({}))],
+                },
+                Message::User {
+                    content: vec![UserBlock::ToolResult {
+                        call_id: "c-e".to_string(),
+                        content: "{}".to_string(),
+                        is_error: false,
+                    }],
+                },
+            ];
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "m-a",
+            )
+            .await
+            .expect("ok");
+            let first = &backend.messages_seen()[0];
+            assert_eq!(
+                first.len(),
+                record.messages.len(),
+                "message count unchanged"
+            );
+            match first.last() {
+                Some(Message::User { content }) => {
+                    assert_eq!(content.len(), 2);
+                    assert_eq!(content[1], UserBlock::Text("m-a".to_string()));
+                }
+                other => panic!("expected trailing User, got {other:?}"),
+            }
+            let events = store.list_events(RID).await.expect("list");
+            assert_eq!(
+                continuations(&events),
+                vec![&Event::Continuation {
+                    seq: 0,
+                    message: "m-a".to_string(),
+                    prior_disposition: done_disposition(),
+                    assembly: "coalesced".to_string(),
+                    reconciled_tool_calls: 0,
+                }]
+            );
+        }
+
+        #[tokio::test]
+        async fn resume_continue_pushes_new_user_message_after_assistant() {
+            // (b) a record ending in an Assistant turn with no tool calls.
+            let record = terminal_record(done_disposition());
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "m-b",
+            )
+            .await
+            .expect("ok");
+            let mut expected = record.messages.clone();
+            expected.push(user_text("m-b"));
+            assert_eq!(backend.messages_seen()[0], expected);
+            let events = store.list_events(RID).await.expect("list");
+            let cont = continuations(&events);
+            assert_eq!(cont.len(), 1);
+            match cont[0] {
+                Event::Continuation {
+                    seq,
+                    message,
+                    prior_disposition,
+                    assembly,
+                    reconciled_tool_calls,
+                } => {
+                    assert_eq!(*seq, 0, "first event in this log");
+                    assert_eq!(message, "m-b");
+                    assert_eq!(*prior_disposition, done_disposition());
+                    assert_eq!(assembly, "new_user_message");
+                    assert_eq!(*reconciled_tool_calls, 0);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn resume_continue_reconciles_dangling_tail_before_message() {
+            // (c) Blocked record whose snapshot ends mid-turn on call "c1".
+            let mut record = make_minimal_record("wake-task", 1);
+            record.disposition = Some(blocked_disposition());
+            record.messages = vec![
+                user_text("original task"),
+                Message::Assistant {
+                    content: vec![tool_call("c1", "echo", serde_json::json!({}))],
+                },
+            ];
+            let store = seed(&record).await;
+            store
+                .append_event(
+                    RID,
+                    Event::ModelCall {
+                        seq: 0,
+                        model: "m".to_string(),
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                    },
+                )
+                .await
+                .expect("append");
+            store
+                .append_event(
+                    RID,
+                    Event::ToolCallStarted {
+                        seq: 0,
+                        name: "echo".to_string(),
+                        args: serde_json::json!({}),
+                        call_id: "c1".to_string(),
+                    },
+                )
+                .await
+                .expect("append");
+
+            let backend = finish_done_backend();
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "rebase onto main",
+            )
+            .await
+            .expect("ok");
+
+            let first = &backend.messages_seen()[0];
+            assert_eq!(
+                first.last(),
+                Some(&Message::User {
+                    content: vec![
+                        UserBlock::ToolResult {
+                            call_id: "c1".to_string(),
+                            content: "interrupted by host restart".to_string(),
+                            is_error: true,
+                        },
+                        UserBlock::Text("rebase onto main".to_string()),
+                    ],
+                })
+            );
+            let events = store.list_events(RID).await.expect("list");
+            let synthetic: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    matches!(e, Event::ToolCallResult { is_error: true, summary, .. }
+                        if summary == "interrupted by host restart")
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                synthetic.len(),
+                1,
+                "exactly one synthetic result: {events:?}"
+            );
+            let cont_idx = events
+                .iter()
+                .position(|e| matches!(e, Event::Continuation { .. }))
+                .expect("continuation");
+            assert!(
+                synthetic[0] < cont_idx,
+                "synthetic result precedes Continuation"
+            );
+            assert!(matches!(
+                &events[cont_idx],
+                Event::Continuation { assembly, reconciled_tool_calls: 1, prior_disposition, .. }
+                    if assembly == "coalesced" && *prior_disposition == blocked_disposition()
+            ));
+        }
+
+        #[tokio::test]
+        async fn resume_continue_accepts_empty_message_verbatim() {
+            let record = terminal_record(done_disposition());
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "",
+            )
+            .await
+            .expect("empty message is accepted");
+            assert_eq!(
+                backend.messages_seen()[0].last(),
+                Some(&Message::User {
+                    content: vec![UserBlock::Text(String::new())],
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn resume_continue_malformed_history_fails_closed() {
+            let mut record = terminal_record(done_disposition());
+            // index 0 User, 1 Assistant, 2 User, 3 User — breaks at 3.
+            record.messages = vec![
+                user_text("original task"),
+                assistant_text("a"),
+                user_text("u1"),
+                user_text("u2"),
+            ];
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            let err = resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "wake",
+            )
+            .await
+            .expect_err("malformed");
+            assert!(
+                matches!(&err, ResumeError::MalformedHistory { run_id, index: 3 } if run_id == RID),
+                "{err:?}"
+            );
+            assert_eq!(backend.calls(), 0);
+            assert!(store.list_events(RID).await.expect("list").is_empty());
+            assert_eq!(load(&store, RID).await, record, "no checkpoint written");
+        }
+
+        #[test]
+        fn alternation_violation_finds_each_shape() {
+            assert_eq!(alternation_violation(&[]), None);
+            assert_eq!(
+                alternation_violation(&[user_text("a"), assistant_text("b"), user_text("c")]),
+                None
+            );
+            assert_eq!(
+                alternation_violation(&[user_text("a"), assistant_text("b"), assistant_text("c")]),
+                Some(2)
+            );
+            assert_eq!(
+                alternation_violation(&[user_text("a"), user_text("b")]),
+                Some(1)
+            );
+            assert_eq!(
+                alternation_violation(&[user_text("a"), assistant_text("b")]),
+                Some(1),
+                "a history not ending in User is malformed at its last index"
+            );
+        }
+
+        #[tokio::test]
+        async fn resume_continue_stamps_model_calls_with_record_backend_label() {
+            let s = BackendSettings {
+                kind: BackendKind::Ollama,
+                model: "glm".to_string(),
+                think: None,
+                num_ctx: None,
+                num_ctx_source: None,
+                max_tokens: None,
+                max_tokens_source: None,
+                keep_alive: None,
+            };
+            let mut record = terminal_record(done_disposition());
+            record.backend_settings = Some(s.clone());
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5),
+                Arc::clone(&store),
+                RID,
+                "wake",
+            )
+            .await
+            .expect("ok");
+            let events = store.list_events(RID).await.expect("list");
+            let models: Vec<&String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ModelCall { model, .. } => Some(model),
+                    _ => None,
+                })
+                .collect();
+            assert!(!models.is_empty());
+            assert!(models.iter().all(|m| **m == s.model_label()), "{models:?}");
+            assert_eq!(load(&store, RID).await.backend_settings, Some(s));
+        }
+
+        #[tokio::test]
+        async fn resume_continue_end_turn_leaves_run_non_terminal() {
+            let record = terminal_record(done_disposition());
+            let store = seed(&record).await;
+            let backend = MockBackend::from_turns(vec![turn_with(
+                vec![ContentBlock::Text("sure, done".to_string())],
+                StopReason::EndTurn,
+            )]);
+            let config = RunConfig::new("task", 5).with_stop_policy(StopPolicy::EndTurn);
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+            resume_continue(
+                &backend,
+                &tools,
+                &ctx,
+                &config,
+                Arc::clone(&store),
+                RID,
+                "chat",
+            )
+            .await
+            .expect("ok");
+            assert_eq!(backend.calls(), 1);
+            assert_eq!(load(&store, RID).await.disposition, None);
+
+            let err = resume_continue(
+                &backend,
+                &tools,
+                &ctx,
+                &config,
+                Arc::clone(&store),
+                RID,
+                "again",
+            )
+            .await
+            .expect_err("now non-terminal");
+            assert!(matches!(&err, ResumeError::NotTerminal(id) if id == RID));
+            assert_eq!(backend.calls(), 1, "no further backend call");
+        }
+
+        #[tokio::test]
+        async fn resume_continue_triple_wake_same_run_id() {
+            let store: Arc<dyn RunStore> =
+                Arc::new(SqliteRunStore::open_in_memory().expect("open"));
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+            let config = RunConfig::new("task", 5);
+            let pers = Persistence {
+                store: Arc::clone(&store),
+                task_id: "t".to_string(),
+                attempt_n: 0,
+                model_label: "test-model".to_string(),
+                backend_settings: None,
+            };
+            run_persisted(&finish_done_backend(), &tools, &ctx, &config, &pers)
+                .await
+                .expect("seed run");
+            let rid = run_id("t", 0);
+            assert_eq!(rid, "t:0");
+            let seed_attempt = load(&store, &rid).await.attempt_n;
+
+            for msg in ["m1", "m2"] {
+                resume_continue(
+                    &finish_done_backend(),
+                    &tools,
+                    &ctx,
+                    &config,
+                    Arc::clone(&store),
+                    &rid,
+                    msg,
+                )
+                .await
+                .expect("wake");
+            }
+
+            let events = store.list_events(&rid).await.expect("list");
+            let seqs: Vec<u64> = events
+                .iter()
+                .map(|e| match e {
+                    Event::ModelCall { seq, .. }
+                    | Event::ToolCallStarted { seq, .. }
+                    | Event::ToolCallResult { seq, .. }
+                    | Event::PhaseTransition { seq, .. }
+                    | Event::BudgetTick { seq, .. }
+                    | Event::DispositionSet { seq, .. }
+                    | Event::Continuation { seq, .. } => *seq,
+                })
+                .collect();
+            assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Event::DispositionSet { .. }))
+                    .count(),
+                3
+            );
+            let messages: Vec<&str> = continuations(&events)
+                .into_iter()
+                .map(|e| match e {
+                    Event::Continuation { message, .. } => message.as_str(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            assert_eq!(messages, vec!["m1", "m2"]);
+            // Nothing landed under any other id.
+            assert!(store.load("t:1").await.expect("load").is_none());
+
+            let rec = load(&store, &rid).await;
+            assert_eq!(rec.run_id, rid);
+            assert_eq!(rec.attempt_n, seed_attempt);
+            assert!(matches!(rec.disposition, Some(Disposition::Done { .. })));
+            let pos = |needle: &str| {
+                rec.messages
+                    .iter()
+                    .position(|m| match m {
+                        Message::User { content } => content
+                            .iter()
+                            .any(|b| *b == UserBlock::Text(needle.to_string())),
+                        Message::Assistant { .. } => false,
+                    })
+                    .expect("message present")
+            };
+            let (p1, p2) = (pos("m1"), pos("m2"));
+            assert!(p1 < p2);
+            assert!(matches!(rec.messages[p1 + 1], Message::Assistant { .. }));
+            assert!(matches!(rec.messages[p2 + 1], Message::Assistant { .. }));
+        }
+
+        #[tokio::test]
+        async fn resume_continue_transcript_carries_continuation_key_crash_does_not() {
+            let dir = TempDir::new().expect("tempdir");
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+
+            // Continue pass: key present with the exact object.
+            let path = dir.path().join("cont.jsonl");
+            let store = seed(&terminal_record(blocked_disposition())).await;
+            let config = RunConfig::new("task", 5).with_transcript(path.clone(), "t");
+            resume_continue(
+                &finish_done_backend(),
+                &tools,
+                &ctx,
+                &config,
+                store,
+                RID,
+                "wake up",
+            )
+            .await
+            .expect("ok");
+            let lines = read_transcript_lines(&path);
+            assert_eq!(lines[0]["event"], "run_start");
+            assert_eq!(lines[0]["resume"], true);
+            assert_eq!(lines[0]["run_id"], RID);
+            assert_eq!(
+                lines[0]["continuation"],
+                serde_json::json!({
+                    "message": "wake up",
+                    "prior_disposition": serde_json::to_value(blocked_disposition()).unwrap(),
+                    "assembly": "new_user_message",
+                    "reconciled_tool_calls": 0,
+                })
+            );
+
+            // Crash resume: key absent.
+            let path = dir.path().join("crash.jsonl");
+            let mut record = make_minimal_record("wake-task", 1);
+            record.messages = vec![user_text("original task")];
+            let store = seed(&record).await;
+            let config = RunConfig::new("task", 5).with_transcript(path.clone(), "t");
+            resume(
+                &finish_done_backend(),
+                &tools,
+                &ctx,
+                &config,
+                store,
+                RID,
+                ResumeMode::Crash,
+            )
+            .await
+            .expect("ok");
+            let lines = read_transcript_lines(&path);
+            assert_eq!(lines[0]["event"], "run_start");
+            assert!(!lines[0].as_object().unwrap().contains_key("continuation"));
+        }
+
+        #[tokio::test]
+        async fn resume_continue_rerenders_system_and_tools_like_run() {
+            // MemoryMode::Off (the default) and the SAME config.task on both.
+            let config = RunConfig::new("the-original-task-text", 5);
+            assert_eq!(config.memory_mode, MemoryMode::Off);
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+
+            let run_backend = finish_done_backend();
+            let _ = run(&run_backend, &tools, &ctx, &config).await;
+
+            let store = seed(&terminal_record(done_disposition())).await;
+            let cont_backend = finish_done_backend();
+            resume_continue(&cont_backend, &tools, &ctx, &config, store, RID, "wake")
+                .await
+                .expect("ok");
+
+            assert_eq!(
+                cont_backend.systems_seen()[0],
+                run_backend.systems_seen()[0]
+            );
+            assert_eq!(cont_backend.tools_seen()[0], run_backend.tools_seen()[0]);
+            // config.task is never re-injected as a user message.
+            let rendered = prompt::render_task_prompt(&config.task);
+            for m in &cont_backend.messages_seen()[0] {
+                if let Message::User { content } = m {
+                    for b in content {
+                        assert_ne!(*b, UserBlock::Text(config.task.clone()));
+                        assert_ne!(*b, UserBlock::Text(rendered.clone()));
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn resume_continue_carries_consumed_and_breaches_before_any_turn() {
+            let mut record = terminal_record(done_disposition());
+            record.budgets.consumed.tokens = 500;
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            let result = resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &RunConfig::new("task", 5).with_token_budget(100),
+                Arc::clone(&store),
+                RID,
+                "more please",
+            )
+            .await
+            .expect("ok");
+            assert!(
+                matches!(result.outcome, LoopOutcome::BudgetExhausted { .. }),
+                "{:?}",
+                result.outcome
+            );
+            assert_eq!(backend.calls(), 0);
+            assert!(matches!(
+                load(&store, RID).await.disposition,
+                Some(Disposition::Failed {
+                    mode: FailureMode::BudgetExhausted,
+                    ..
+                })
+            ));
+            let events = store.list_events(RID).await.expect("list");
+            let idx = events
+                .iter()
+                .position(|e| matches!(e, Event::Continuation { .. }))
+                .expect("continuation");
+            let after = &events[idx + 1..];
+            assert_eq!(after.len(), 1, "{after:?}");
+            assert!(matches!(after[0], Event::DispositionSet { .. }));
+        }
     }
 }

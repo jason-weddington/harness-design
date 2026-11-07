@@ -237,6 +237,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::PhaseTransition { .. } => "PhaseTransition",
         Event::BudgetTick { .. } => "BudgetTick",
         Event::DispositionSet { .. } => "DispositionSet",
+        Event::Continuation { .. } => "Continuation",
     }
 }
 
@@ -283,6 +284,19 @@ fn with_seq(event: Event, seq: u64) -> Event {
         Event::PhaseTransition { from, to, .. } => Event::PhaseTransition { seq, from, to },
         Event::BudgetTick { consumed, .. } => Event::BudgetTick { seq, consumed },
         Event::DispositionSet { disposition, .. } => Event::DispositionSet { seq, disposition },
+        Event::Continuation {
+            message,
+            prior_disposition,
+            assembly,
+            reconciled_tool_calls,
+            ..
+        } => Event::Continuation {
+            seq,
+            message,
+            prior_disposition,
+            assembly,
+            reconciled_tool_calls,
+        },
     }
 }
 
@@ -712,7 +726,8 @@ mod tests {
                 | Event::ToolCallResult { seq, .. }
                 | Event::PhaseTransition { seq, .. }
                 | Event::BudgetTick { seq, .. }
-                | Event::DispositionSet { seq, .. } => *seq,
+                | Event::DispositionSet { seq, .. }
+                | Event::Continuation { seq, .. } => *seq,
             })
             .collect();
         assert_eq!(seqs, vec![0, 1, 2, 3], "payloads carry the assigned seq");
@@ -728,6 +743,36 @@ mod tests {
                 "DispositionSet",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn continuation_event_append_list_round_trip() {
+        let store = SqliteRunStore::open_in_memory().expect("open");
+        let ev = Event::Continuation {
+            seq: 42,
+            message: "rebase onto main".to_string(),
+            prior_disposition: Disposition::Blocked {
+                decision_needed: "conflicts".to_string(),
+            },
+            assembly: "coalesced".to_string(),
+            reconciled_tool_calls: 2,
+        };
+        let seq = store.append_event("run-c", ev).await.expect("append");
+        assert_eq!(seq, 0);
+        let events = store.list_events("run-c").await.expect("list");
+        assert_eq!(
+            events,
+            vec![Event::Continuation {
+                seq: 0,
+                message: "rebase onto main".to_string(),
+                prior_disposition: Disposition::Blocked {
+                    decision_needed: "conflicts".to_string(),
+                },
+                assembly: "coalesced".to_string(),
+                reconciled_tool_calls: 2,
+            }]
+        );
+        assert_eq!(event_kind(&events[0]), "Continuation");
     }
 
     #[tokio::test]
@@ -985,6 +1030,18 @@ mod tests {
                 },
                 "DispositionSet",
             ),
+            (
+                Event::Continuation {
+                    seq: 0,
+                    message: "wake".to_string(),
+                    prior_disposition: Disposition::Blocked {
+                        decision_needed: "d".to_string(),
+                    },
+                    assembly: "new_user_message".to_string(),
+                    reconciled_tool_calls: 0,
+                },
+                "Continuation",
+            ),
         ];
         for (ev, expected) in cases {
             assert_eq!(event_kind(ev), *expected);
@@ -1032,6 +1089,15 @@ mod tests {
                     decision_needed: "?".to_string(),
                 },
             },
+            Event::Continuation {
+                seq: 99,
+                message: "wake".to_string(),
+                prior_disposition: Disposition::Blocked {
+                    decision_needed: "d".to_string(),
+                },
+                assembly: "coalesced".to_string(),
+                reconciled_tool_calls: 1,
+            },
         ];
         for ev in cases {
             let stamped = with_seq(ev, 7);
@@ -1041,7 +1107,8 @@ mod tests {
                 | Event::ToolCallResult { seq, .. }
                 | Event::PhaseTransition { seq, .. }
                 | Event::BudgetTick { seq, .. }
-                | Event::DispositionSet { seq, .. } => *seq,
+                | Event::DispositionSet { seq, .. }
+                | Event::Continuation { seq, .. } => *seq,
             };
             assert_eq!(new_seq, 7);
         }
