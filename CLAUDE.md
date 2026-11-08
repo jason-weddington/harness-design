@@ -57,10 +57,11 @@ Ollama's cloud prices change, but its library pages are stable URLs, so check pr
 
 - [glm-5.3](https://ollama.com/library/glm-5.3) — `talos-glm`
 - [glm-5.3-flash](https://ollama.com/library/glm-5.3-flash) — `talos-glm-flash`
-- [mistral-large-4](https://ollama.com/library/mistral-large-4) — candidate (smoke-tested 2026-11-02); caps output at 262,144 tokens, so talos at `OLLAMA_NUM_CTX=1048576` fails its first turn (derived `max_tokens` exceeds the cap)
-- [deepseek-v4.1-flash](https://ollama.com/library/deepseek-v4.1-flash) — candidate (smoke-tested 2026-11-02); has separate peak and off-peak prices, and caps output at 393,216 tokens, so it has the same 1M `num_ctx` failure
+- [mistral-large-4](https://ollama.com/library/mistral-large-4) — candidate (smoke-tested 2026-11-02); caps output at 262,144 tokens (clamped automatically at 131,072 since talos 0.17.0-6)
+- [deepseek-v4.1-flash](https://ollama.com/library/deepseek-v4.1-flash) — `talos-deepseek` (qualified 2026-11-03, `kb-04936`); has separate peak and off-peak prices, and caps output at 393,216 tokens (clamped at 131,072 since talos 0.17.0-6)
+- [beam](https://ollama.com/library/beam) — `talos-beam` (501B by Reflection, 1M context, smoke-tested 3/3 with 0 nudges on 2026-11-08, `kb-05287`)
 
-Prices as read on 2026-11-02 (per 1M tokens, input / cached / output): glm-5.3 $1.40 / $0.26 / $4.40; glm-5.3-flash $0.15 / $0.03 / $0.50; mistral-large-4 $0.70 / $0.07 / $2.10; deepseek-v4.1-flash peak $0.30 / $0.006 / $1.20, off-peak $0.15 / $0.003 / $0.60.
+Prices as read on 2026-11-08 (per 1M tokens, input / cached / output): glm-5.3 $1.40 / $0.26 / $4.40; glm-5.3-flash $0.15 / $0.03 / $0.50; mistral-large-4 $0.70 / $0.07 / $2.10; deepseek-v4.1-flash peak $0.30 / $0.006 / $1.20, off-peak $0.15 / $0.003 / $0.60; beam $0.125 / $0.015 / $0.40 (free promo until 2026-11-09 00:01 PST).
 
 ## Model capability reference — SWE-bench Pro
 
