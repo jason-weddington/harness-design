@@ -26,11 +26,11 @@
 //!
 //! ## `SQLite` crate choice — why `rusqlite` (vs. `sqlx`)
 //!
-//! `rusqlite` 0.39 with the `bundled` feature. Reasons:
+//! `rusqlite` `=0.41` with the `bundled` feature. Reasons:
 //!
 //! 1. **License and version alignment.** Every transitive crate satisfies the
 //!    `MIT / Apache-2.0 / Unicode-3.0 / Zlib` policy in `deny.toml`, and
-//!    `0.39` aligns `libsqlite3-sys` (`links = "sqlite3"`) with downstream
+//!    `=0.41` aligns `libsqlite3-sys` (`links = "sqlite3"`) with downstream
 //!    workspace consumers (such as `tightbeam`). `sqlx` would pull a
 //!    much larger tree (`sqlx-core`, `sqlx-macros`, `sqlx-sqlite`, async-rt
 //!    shims, …) with more license surface.
