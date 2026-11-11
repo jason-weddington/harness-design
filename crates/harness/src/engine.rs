@@ -128,7 +128,7 @@
 //! [`ChecksRunner`]: crate::exec::ChecksRunner
 //! [`TurnRequest`]: crate::model::TurnRequest
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,7 +142,6 @@ use crate::exec::{
     self, ChangeEvidence, ChangeObserver, CheckReport, ChecksRunner, GitTreeObserver,
     TreeObservation,
 };
-use crate::memory::{self, Memory, MemoryMode, NoMemory};
 use crate::model::{self, Message, SamplingParams, TurnRequest, UserBlock};
 use crate::prompt;
 use crate::run_record::{
@@ -158,10 +157,6 @@ use crate::transcript::{TranscriptConfig, TranscriptWriter};
 /// The registered name of the finish tool — the loop recognizes termination by
 /// matching an executed call's name against this.
 pub const FINISH_TOOL_NAME: &str = "finish";
-
-/// The bound on [`Memory::flush`] at run end: a slow memory store can delay
-/// the end of a run by at most this much.
-pub const MEMORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A compiled JSON Schema every `finish(answer)` payload is validated
 /// against — answer mode's mechanical verifier, playing the role a green gate
@@ -408,15 +403,6 @@ pub struct RunConfig {
     /// Defaults to [`COMPACT_THRESHOLD_PCT`] (the pinned 90). Override via
     /// [`RunConfig::with_compact_threshold_pct`].
     pub compact_threshold_pct: u64,
-    /// The knowledge-base memory consulted by the loop (see
-    /// [`crate::memory`]). Defaults to [`NoMemory`]; it is never called while
-    /// [`RunConfig::memory_mode`] is [`MemoryMode::Off`]. Set via
-    /// [`RunConfig::with_memory`].
-    pub memory: Arc<dyn Memory>,
-    /// How much of [`RunConfig::memory`]'s advice the loop may apply.
-    /// Defaults to [`MemoryMode::Off`], under which every surface is
-    /// byte-identical to a run without the memory seam.
-    pub memory_mode: MemoryMode,
     /// Per-server MCP connect reports from [`crate::mcp::connect_and_register`]
     /// (empty by default). The loop re-emits each as an `mcp_connected` /
     /// `mcp_connect_failed` transcript line after `run_start` on every
@@ -426,8 +412,7 @@ pub struct RunConfig {
     ///
     /// When `None`, the loop renders [`prompt::render_system_prompt`] (or
     /// [`prompt::render_answer_system_prompt`] in answer mode). When `Some`,
-    /// this string is used directly as the base system prompt (with any active
-    /// [`Memory::session_slice`] appended after, matching the template path).
+    /// this string is used directly as the system prompt.
     /// Set via [`RunConfig::with_system_prompt`].
     pub system_prompt: Option<String>,
     /// How the loop treats a model turn that makes no tool calls
@@ -686,8 +671,6 @@ impl RunConfig {
             transcript: None,
             answer_schema: None,
             compact_threshold_pct: COMPACT_THRESHOLD_PCT,
-            memory: Arc::new(NoMemory),
-            memory_mode: MemoryMode::Off,
             mcp_reports: Vec::new(),
             system_prompt: None,
             stop_policy: StopPolicy::RequireFinish,
@@ -825,15 +808,6 @@ impl RunConfig {
     #[must_use]
     pub fn with_compact_threshold_pct(mut self, pct: u64) -> Self {
         self.compact_threshold_pct = pct;
-        self
-    }
-
-    /// Attach a knowledge-base [`Memory`] and the [`MemoryMode`] ceiling for
-    /// applying its advice. [`MemoryMode::Off`] keeps the memory uncalled.
-    #[must_use]
-    pub fn with_memory(mut self, memory: Arc<dyn Memory>, mode: MemoryMode) -> Self {
-        self.memory = memory;
-        self.memory_mode = mode;
         self
     }
 
@@ -1486,26 +1460,6 @@ pub struct RunStats {
     /// [`Self::compaction_pre_reasoning_chars_sum`] for the chars-not-tokens
     /// deviation. Counted since THIS loop invocation.
     pub post_compaction_reasoning_chars: Vec<u64>,
-    /// Memory decisions applied as an annotation (see [`crate::memory`]).
-    /// Counted since THIS loop invocation; zero whenever memory is off.
-    pub memory_annotations: u32,
-    /// Tool calls denied by memory (not executed). Counted since THIS loop
-    /// invocation; zero whenever memory is off.
-    pub memory_denies: u32,
-    /// Calls to a tool registered by the memory, counted whether the call
-    /// is then denied, errors or succeeds. Counted since THIS loop
-    /// invocation; zero whenever memory is off.
-    pub memory_kb_tool_calls: u32,
-    /// Decisions with reason `retry_of_denied`: unchanged retries of a
-    /// denied call, which are allowed. Counted since THIS loop invocation;
-    /// zero whenever memory is off.
-    pub memory_deny_overrides: u32,
-    /// `Some(reason)` when memory was on but [`Memory::degraded`] reported a
-    /// failure, so the invocation fell back to Off behaviour. Counted since
-    /// THIS loop invocation; `None` whenever memory is off. An `Option`, not
-    /// a bool: `RunStats` already carries the clippy-pedantic maximum of
-    /// three bools.
-    pub memory_degraded: Option<String>,
     /// Invocations of tools whose [`crate::tool::Tool::is_mcp`] is true.
     /// Counted since THIS loop invocation, so a resumed run starts from zero.
     pub mcp_tool_calls: u32,
@@ -1513,24 +1467,6 @@ pub struct RunStats {
     /// true. Counted since THIS loop invocation, so a resumed run starts from
     /// zero.
     pub mcp_tool_call_errors: u32,
-    /// Memory reports ([`Memory::after_tool`]) the store acknowledged, as
-    /// settled by [`Memory::flush`] at run end. Zero whenever memory is off
-    /// and when the flush hit its bound.
-    pub memory_events_sent: u32,
-    /// Memory reports that failed (transport error, timeout, non-2xx).
-    /// Zero whenever memory is off.
-    pub memory_events_failed: u32,
-    /// Memory reports not sent because the adapter's per-run cap was
-    /// reached. Zero whenever memory is off.
-    pub memory_events_capped: u32,
-    /// Turn digests the store acknowledged, as settled by [`Memory::flush`]
-    /// at run end. Zero whenever memory is off and when the flush hit its
-    /// bound.
-    pub memory_digests_sent: u32,
-    /// Turn digests that failed (transport error, timeout, non-2xx, or
-    /// unfittable). Zero whenever memory is off and when the flush hit its
-    /// bound.
-    pub memory_digests_failed: u32,
     /// Count of turns whose cache-diagnostics `type` was `model_changed`.
     /// The four token-carrying kinds are the ONLY ones counted here:
     /// `PreviousMessageNotFound` and `Unavailable` mean no comparison was
@@ -1554,23 +1490,6 @@ pub struct RunStats {
     /// Sum of `cache_missed_input_tokens` across the four token-carrying
     /// kinds — a magnitude estimate, NOT a billing number.
     pub cache_missed_input_tokens: u64,
-    /// Turns eligible for a belief check (mode `belief-check`, memory
-    /// active, at least one non-finish call). Zero in every other mode.
-    pub memory_belief_eligible_turns: u32,
-    /// `belief_check` transcript events emitted. Zero in every other mode.
-    pub memory_belief_checks: u32,
-    /// Belief checks that injected (suppressed the turn's calls).
-    pub memory_belief_injections: u32,
-    /// Calls not executed because a belief check injected.
-    pub memory_belief_suppressed_calls: u32,
-    /// Belief checks recorded with `suppressed_reason` `timeout`.
-    pub memory_belief_timeouts: u32,
-    /// Belief checks recorded with `suppressed_reason` `error`.
-    pub memory_belief_errors: u32,
-    /// `belief_check_outcome` events with `next_action_changed` true.
-    pub memory_belief_actions_changed: u32,
-    /// Summed wall time spent awaiting belief checks, in milliseconds.
-    pub memory_belief_wait_ms: u64,
 }
 
 /// The full result of one [`run`] call: the terminal [`LoopOutcome`] plus the
@@ -2350,34 +2269,6 @@ fn checks_rejected(
     }
 }
 
-/// The harness correction a handled `finish` call represents, if any:
-/// a tree-unchanged `done` is `no_change`; a red-checks `already_satisfied`
-/// or `done` is `claim_rejected`; every other outcome (accepted, schema,
-/// modified-workspace, wrong-mode, invalid, missing-reason) is `None`.
-fn finish_correction(
-    outcome: &FinishOutcome,
-    input: &Value,
-) -> Option<(memory::CorrectionTrigger, String)> {
-    let field = |key: &str| input[key].as_str().unwrap_or_default().to_string();
-    match outcome.rejection {
-        Some(FinishRejection::NoChange) => Some((
-            memory::CorrectionTrigger::NoChange,
-            no_change_rejection_content(),
-        )),
-        Some(FinishRejection::AlreadySatisfiedChecks) => Some((
-            memory::CorrectionTrigger::ClaimRejected,
-            format!("finish(already_satisfied): {}", field("reason")),
-        )),
-        None if outcome.finish.is_none() && outcome.report.as_ref().is_some_and(|r| !r.passed) => {
-            Some((
-                memory::CorrectionTrigger::ClaimRejected,
-                format!("finish(done): {}", field("summary")),
-            ))
-        }
-        _ => None,
-    }
-}
-
 /// Handle a `finish` call: verify a `done` claim against `config.checks`
 /// when configured, or accept it on trust when not — and, on a green verdict,
 /// additionally require that the workspace actually moved since the run
@@ -2820,32 +2711,14 @@ pub async fn run(
         compaction_pre_reasoning_chars_sum: 0,
         compaction_pre_reasoning_turns: 0,
         post_compaction_reasoning_chars: Vec::new(),
-        memory_annotations: 0,
-        memory_denies: 0,
-        memory_kb_tool_calls: 0,
-        memory_deny_overrides: 0,
-        memory_degraded: None,
         mcp_tool_calls: 0,
         mcp_tool_call_errors: 0,
-        memory_events_sent: 0,
-        memory_events_failed: 0,
-        memory_events_capped: 0,
-        memory_digests_sent: 0,
-        memory_digests_failed: 0,
         cache_miss_model_changed: 0,
         cache_miss_system_changed: 0,
         cache_miss_tools_changed: 0,
         cache_miss_messages_changed: 0,
         cache_miss_other: 0,
         cache_missed_input_tokens: 0,
-        memory_belief_eligible_turns: 0,
-        memory_belief_checks: 0,
-        memory_belief_injections: 0,
-        memory_belief_suppressed_calls: 0,
-        memory_belief_timeouts: 0,
-        memory_belief_errors: 0,
-        memory_belief_actions_changed: 0,
-        memory_belief_wait_ms: 0,
     };
     let task_message = match config.stop_policy {
         StopPolicy::RequireFinish => prompt::render_task_prompt(&config.task),
@@ -2937,32 +2810,14 @@ pub async fn run_persisted(
         compaction_pre_reasoning_chars_sum: 0,
         compaction_pre_reasoning_turns: 0,
         post_compaction_reasoning_chars: Vec::new(),
-        memory_annotations: 0,
-        memory_denies: 0,
-        memory_kb_tool_calls: 0,
-        memory_deny_overrides: 0,
-        memory_degraded: None,
         mcp_tool_calls: 0,
         mcp_tool_call_errors: 0,
-        memory_events_sent: 0,
-        memory_events_failed: 0,
-        memory_events_capped: 0,
-        memory_digests_sent: 0,
-        memory_digests_failed: 0,
         cache_miss_model_changed: 0,
         cache_miss_system_changed: 0,
         cache_miss_tools_changed: 0,
         cache_miss_messages_changed: 0,
         cache_miss_other: 0,
         cache_missed_input_tokens: 0,
-        memory_belief_eligible_turns: 0,
-        memory_belief_checks: 0,
-        memory_belief_injections: 0,
-        memory_belief_suppressed_calls: 0,
-        memory_belief_timeouts: 0,
-        memory_belief_errors: 0,
-        memory_belief_actions_changed: 0,
-        memory_belief_wait_ms: 0,
     };
     let task_message = match config.stop_policy {
         StopPolicy::RequireFinish => prompt::render_task_prompt(&config.task),
@@ -3051,32 +2906,14 @@ pub async fn run_turn(
         compaction_pre_reasoning_chars_sum: 0,
         compaction_pre_reasoning_turns: 0,
         post_compaction_reasoning_chars: Vec::new(),
-        memory_annotations: 0,
-        memory_denies: 0,
-        memory_kb_tool_calls: 0,
-        memory_deny_overrides: 0,
-        memory_degraded: None,
         mcp_tool_calls: 0,
         mcp_tool_call_errors: 0,
-        memory_events_sent: 0,
-        memory_events_failed: 0,
-        memory_events_capped: 0,
-        memory_digests_sent: 0,
-        memory_digests_failed: 0,
         cache_miss_model_changed: 0,
         cache_miss_system_changed: 0,
         cache_miss_tools_changed: 0,
         cache_miss_messages_changed: 0,
         cache_miss_other: 0,
         cache_missed_input_tokens: 0,
-        memory_belief_eligible_turns: 0,
-        memory_belief_checks: 0,
-        memory_belief_injections: 0,
-        memory_belief_suppressed_calls: 0,
-        memory_belief_timeouts: 0,
-        memory_belief_errors: 0,
-        memory_belief_actions_changed: 0,
-        memory_belief_wait_ms: 0,
     };
     let turn_config = config.clone().with_stop_policy(StopPolicy::EndTurn);
     let rid = run_id(&persistence.task_id, persistence.attempt_n);
@@ -3192,7 +3029,6 @@ async fn run_loop_impl(
         .as_ref()
         .map(|p| p.rid.clone())
         .or_else(|| persistence.map(|p| run_id(&p.task_id, p.attempt_n)));
-    let mut belief = BeliefCheckState::default();
     let result = run_loop_body(
         backend,
         tools,
@@ -3206,40 +3042,14 @@ async fn run_loop_impl(
         baseline_override,
         continuation,
         &mut writer,
-        &mut belief,
     )
     .await;
-    if config.memory_mode != MemoryMode::Off {
-        // Bounded: a slow store can delay the run's end by at most this
-        // much, and a flush cut off here aborts its own pending reports.
-        if let Ok(flushed) = tokio::time::timeout(MEMORY_FLUSH_TIMEOUT, config.memory.flush()).await
-        {
-            stats.memory_events_sent += flushed.sent;
-            stats.memory_events_failed += flushed.failed;
-            stats.memory_events_capped += flushed.capped;
-            stats.memory_digests_sent += flushed.digests_sent;
-            stats.memory_digests_failed += flushed.digests_failed;
-        }
-    }
-    // An injection whose next model turn never arrived (any exit path of
-    // the body) still gets its one `belief_check_outcome`, as `null`.
-    if let Some(pending) = belief.pending_outcome.take() {
-        writer.emit(
-            "belief_check_outcome",
-            json!({
-                "iteration": pending.iteration,
-                "entry_id": pending.entry_id,
-                "next_action_changed": Value::Null,
-            }),
-        );
-    }
     emit_run_end(
         &mut writer,
         &result,
         stats,
         run_id_hint.as_deref(),
         config.answer_schema.as_ref(),
-        config.memory_mode,
     );
     result
 }
@@ -3254,7 +3064,6 @@ fn emit_run_end(
     stats: &RunStats,
     run_id: Option<&str>,
     answer_schema: Option<&AnswerSchema>,
-    memory_mode: MemoryMode,
 ) {
     // The cheap runtime audit of the leg-3 invariant. Unlike `Verification`,
     // `Disposition::Done` is a public struct variant with a public `change`
@@ -3348,7 +3157,7 @@ fn emit_run_end(
             "outcome": outcome_str,
             "disposition": disposition,
             "detail": detail,
-            "stats": render_run_end_stats(stats, memory_mode),
+            "stats": render_run_end_stats(stats),
         }),
     );
 }
@@ -3416,7 +3225,7 @@ fn emit_mcp_report(
     }
 }
 
-fn render_run_end_stats(stats: &RunStats, memory_mode: MemoryMode) -> Value {
+fn render_run_end_stats(stats: &RunStats) -> Value {
     let mut rendered = json!({
         "iterations": stats.iterations,
         "input_tokens": stats.input_tokens,
@@ -3449,40 +3258,15 @@ fn render_run_end_stats(stats: &RunStats, memory_mode: MemoryMode) -> Value {
         "compaction_pre_reasoning_chars_sum": stats.compaction_pre_reasoning_chars_sum,
         "compaction_pre_reasoning_turns": stats.compaction_pre_reasoning_turns,
         "post_compaction_reasoning_chars": stats.post_compaction_reasoning_chars,
-        "memory_annotations": stats.memory_annotations,
-        "memory_denies": stats.memory_denies,
-        "memory_kb_tool_calls": stats.memory_kb_tool_calls,
-        "memory_deny_overrides": stats.memory_deny_overrides,
-        "memory_degraded": stats.memory_degraded,
         "mcp_tool_calls": stats.mcp_tool_calls,
         "mcp_tool_call_errors": stats.mcp_tool_call_errors,
-        "memory_events_sent": stats.memory_events_sent,
-        "memory_events_failed": stats.memory_events_failed,
-        "memory_events_capped": stats.memory_events_capped,
     });
-    // Added outside the `json!` literal: one more key there exceeds the
-    // macro's recursion limit. The six cache-miss keys follow the same
-    // precedent and appear in this order.
-    rendered["memory_digests_sent"] = json!(stats.memory_digests_sent);
-    rendered["memory_digests_failed"] = json!(stats.memory_digests_failed);
     rendered["cache_miss_model_changed"] = json!(stats.cache_miss_model_changed);
     rendered["cache_miss_system_changed"] = json!(stats.cache_miss_system_changed);
     rendered["cache_miss_tools_changed"] = json!(stats.cache_miss_tools_changed);
     rendered["cache_miss_messages_changed"] = json!(stats.cache_miss_messages_changed);
     rendered["cache_miss_other"] = json!(stats.cache_miss_other);
     rendered["cache_missed_input_tokens"] = json!(stats.cache_missed_input_tokens);
-    // The belief-check counters exist ONLY in belief-check mode, so every
-    // other mode's `run_end.stats` key set is unchanged.
-    if memory_mode == MemoryMode::BeliefCheck {
-        rendered["memory_belief_eligible_turns"] = json!(stats.memory_belief_eligible_turns);
-        rendered["memory_belief_checks"] = json!(stats.memory_belief_checks);
-        rendered["memory_belief_injections"] = json!(stats.memory_belief_injections);
-        rendered["memory_belief_suppressed_calls"] = json!(stats.memory_belief_suppressed_calls);
-        rendered["memory_belief_timeouts"] = json!(stats.memory_belief_timeouts);
-        rendered["memory_belief_errors"] = json!(stats.memory_belief_errors);
-        rendered["memory_belief_actions_changed"] = json!(stats.memory_belief_actions_changed);
-        rendered["memory_belief_wait_ms"] = json!(stats.memory_belief_wait_ms);
-    }
     rendered
 }
 
@@ -4502,306 +4286,6 @@ fn call_hash(name: &str, input: &Value) -> u64 {
     call_hasher.finish()
 }
 
-/// The set of [`call_hash`]es of a turn's non-finish calls — order- and
-/// duplicate-insensitive by construction.
-fn non_finish_call_set(calls: &[model::ToolCallRequest]) -> BTreeSet<u64> {
-    calls
-        .iter()
-        .filter(|c| c.name != FINISH_TOOL_NAME)
-        .map(|c| call_hash(&c.name, &c.input))
-        .collect()
-}
-
-/// An injected belief check still waiting for the next model turn, so its
-/// `belief_check_outcome` can be emitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingBeliefOutcome {
-    /// The injection's iteration.
-    iteration: u32,
-    /// The injected entry.
-    entry_id: String,
-    /// The suppressed turn's non-finish call set.
-    suppressed: BTreeSet<u64>,
-}
-
-/// Per-loop-invocation belief-check state (`--memory belief-check`).
-/// Created in [`run_loop_impl`] so a pending outcome left by any exit path
-/// of [`run_loop_body`] is still emitted (as `null`) before `run_end`.
-#[derive(Debug, Default)]
-struct BeliefCheckState {
-    /// `entry_id -> (injected_iteration, compactions_at_injection)`.
-    windows: HashMap<String, (u32, u32)>,
-    /// The injection awaiting its outcome event.
-    pending_outcome: Option<PendingBeliefOutcome>,
-    /// The "does not support belief-check" warning was printed.
-    warned_unsupported: bool,
-    /// Error details already warned about.
-    warned_errors: HashSet<String>,
-}
-
-impl BeliefCheckState {
-    /// Whether `entry_id` is inside its re-injection window: injected less
-    /// than [`memory::BELIEF_CHECK_REINJECT_WINDOW`] iterations ago with no
-    /// compaction since.
-    fn in_window(&self, entry_id: &str, iteration: u32, compactions: u32) -> bool {
-        self.windows.get(entry_id).is_some_and(|&(at, comp)| {
-            iteration < at.saturating_add(memory::BELIEF_CHECK_REINJECT_WINDOW)
-                && compactions == comp
-        })
-    }
-}
-
-/// How one belief check resolved (the AC-8 mapping of H-040).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BeliefDecision {
-    /// The turn's calls are suppressed and the top match injected.
-    pub(crate) injected: bool,
-    /// `None` iff injected; otherwise `below_threshold`, `window`,
-    /// `timeout`, `error` or `kb_reason`.
-    pub(crate) suppressed_reason: Option<&'static str>,
-    /// The server reason, set iff `suppressed_reason == kb_reason`.
-    pub(crate) kb_reason: Option<String>,
-    /// The store's response, when there was one.
-    pub(crate) response: Option<memory::BeliefCheckResponse>,
-}
-
-/// Map one belief check's outcome to a [`BeliefDecision`]. Only
-/// `matches[0]` is ever considered; `in_window` answers whether that entry
-/// is inside its re-injection window.
-pub(crate) fn belief_decision(
-    outcome: memory::BeliefCheckOutcome,
-    in_window: impl Fn(&str) -> bool,
-) -> BeliefDecision {
-    let suppressed = |reason: &'static str| BeliefDecision {
-        injected: false,
-        suppressed_reason: Some(reason),
-        kb_reason: None,
-        response: None,
-    };
-    let response = match outcome {
-        memory::BeliefCheckOutcome::Timeout => return suppressed("timeout"),
-        memory::BeliefCheckOutcome::Error(_) => return suppressed("error"),
-        memory::BeliefCheckOutcome::Response(r) => r,
-    };
-    let injectable = response
-        .matches
-        .first()
-        .filter(|top| top.score >= response.threshold);
-    let (injected, suppressed_reason, kb_reason) = match injectable {
-        Some(top) if in_window(&top.entry_id) => (false, Some("window"), None),
-        Some(_) => (true, None, None),
-        None if response.reason == "checked" => (false, Some("below_threshold"), None),
-        None => (false, Some("kb_reason"), Some(response.reason.clone())),
-    };
-    BeliefDecision {
-        injected,
-        suppressed_reason,
-        kb_reason,
-        response: Some(response),
-    }
-}
-
-/// The `belief_check` transcript payload: exactly the schema-of-record keys
-/// (the writer adds `event`, `ts` and `elapsed_ms`).
-fn belief_check_event(
-    iteration: u32,
-    decision: &BeliefDecision,
-    suppressed_ids: &[String],
-) -> Value {
-    let response = decision.response.as_ref();
-    let top = response.and_then(|r| r.matches.first());
-    json!({
-        "iteration": iteration,
-        "entry_id": top.map(|m| m.entry_id.clone()),
-        "score": top.map(|m| m.score),
-        "threshold": response.map(|r| r.threshold),
-        "matcher_version": response.map(|r| r.matcher_version.clone()),
-        "injected": decision.injected,
-        "suppressed_reason": decision.suppressed_reason,
-        "kb_reason": decision.kb_reason,
-        "suppressed_calls": suppressed_ids.len(),
-        "suppressed_call_ids": suppressed_ids,
-        "candidates": response.map(|r| r.candidates),
-        "scored": response.map(|r| r.scored),
-    })
-}
-
-/// Run one eligible turn's belief check: await it under
-/// [`memory::BELIEF_CHECK_TIMEOUT`], count it, update the window state and
-/// emit the `belief_check` event. Returns `Some((fact, entry_id))` when the
-/// turn's calls must all be suppressed.
-async fn run_belief_check(
-    config: &RunConfig,
-    stats: &mut RunStats,
-    writer: &mut TranscriptWriter,
-    belief: &mut BeliefCheckState,
-    calls: &[model::ToolCallRequest],
-    turn_text: &str,
-    reasoning: &str,
-) -> Option<(String, String)> {
-    stats.memory_belief_eligible_turns += 1;
-    let request = memory::BeliefCheckRequest {
-        iteration: stats.iterations,
-        text: turn_text.to_string(),
-        reasoning: reasoning.to_string(),
-        pending_calls: calls
-            .iter()
-            .filter(|c| c.name != FINISH_TOOL_NAME)
-            .map(|c| (c.name.clone(), c.input.clone()))
-            .collect(),
-    };
-    let started = Instant::now();
-    let awaited = tokio::time::timeout(
-        memory::BELIEF_CHECK_TIMEOUT,
-        config.memory.belief_check(request),
-    )
-    .await;
-    stats.memory_belief_wait_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let outcome = match awaited {
-        Ok(Some(outcome)) => outcome,
-        Err(_elapsed) => memory::BeliefCheckOutcome::Timeout,
-        Ok(None) => {
-            if !belief.warned_unsupported {
-                belief.warned_unsupported = true;
-                eprintln!("warning: memory does not support belief-check; running as annotate");
-            }
-            return None;
-        }
-    };
-    if let memory::BeliefCheckOutcome::Error(detail) = &outcome
-        && belief.warned_errors.insert(detail.clone())
-    {
-        eprintln!("warning: belief-check error ({detail})");
-    }
-    let iteration = stats.iterations;
-    let compactions = stats.compactions;
-    let decision = belief_decision(outcome, |id| belief.in_window(id, iteration, compactions));
-    stats.memory_belief_checks += 1;
-    match decision.suppressed_reason {
-        Some("timeout") => stats.memory_belief_timeouts += 1,
-        Some("error") => stats.memory_belief_errors += 1,
-        _ => {}
-    }
-    let mut injection = None;
-    let mut suppressed_ids: Vec<String> = Vec::new();
-    if decision.injected
-        && let Some(top) = decision.response.as_ref().and_then(|r| r.matches.first())
-    {
-        suppressed_ids = calls.iter().map(|c| c.id.clone()).collect();
-        stats.memory_belief_injections += 1;
-        stats.memory_belief_suppressed_calls +=
-            u32::try_from(suppressed_ids.len()).unwrap_or(u32::MAX);
-        belief
-            .windows
-            .insert(top.entry_id.clone(), (iteration, compactions));
-        belief.pending_outcome = Some(PendingBeliefOutcome {
-            iteration,
-            entry_id: top.entry_id.clone(),
-            suppressed: non_finish_call_set(calls),
-        });
-        injection = Some((top.corrected_fact.trim().to_string(), top.entry_id.clone()));
-    }
-    writer.emit(
-        "belief_check",
-        belief_check_event(iteration, &decision, &suppressed_ids),
-    );
-    injection
-}
-
-/// What the memory run-start sequence produced for one loop invocation.
-/// Only built when `config.memory_mode != Off`.
-struct MemoryRun {
-    /// On and not degraded: `before_tool` is consulted per call.
-    active: bool,
-    /// The caller's registry plus the memory tools, when active.
-    registry: Option<ToolRegistry>,
-    /// The memory-tool names actually registered (collisions excluded).
-    tool_names: Vec<String>,
-    /// The trimmed, non-blank session slice, if any.
-    slice: Option<String>,
-    /// The `memory_slice` transcript payload.
-    slice_event: Value,
-}
-
-/// The memory run-start sequence: `degraded()` → `label()` → (when not
-/// degraded) `tools()` → `session_slice()` → `observe(RunStart)`, each
-/// exactly once. A degraded memory fails open to Off behaviour with one
-/// stderr warning.
-fn memory_run_start(
-    memory: &dyn Memory,
-    tools: &ToolRegistry,
-    stats: &mut RunStats,
-    task: &str,
-) -> MemoryRun {
-    let degraded = memory.degraded();
-    let source = memory.label();
-    let kb_session_id = memory.session_id();
-    let with_session = |mut ev: Value| {
-        if let Some(id) = &kb_session_id {
-            ev["kb_session_id"] = json!(id);
-        }
-        ev
-    };
-    if let Some(reason) = degraded {
-        eprintln!("warning: memory degraded to off ({reason})");
-        stats.memory_degraded = Some(reason.clone());
-        return MemoryRun {
-            active: false,
-            registry: None,
-            tool_names: Vec::new(),
-            slice: None,
-            slice_event: with_session(json!({
-                "items": 0,
-                "chars": 0,
-                "degraded": reason,
-                "source": source,
-                "memory_tools": [],
-                "memory_tools_dropped": [],
-            })),
-        };
-    }
-    let mut registry = tools.clone();
-    let mut tool_names = Vec::new();
-    let mut dropped = Vec::new();
-    for boxed in memory.tools() {
-        let name = boxed.name().to_string();
-        if registry.get(&name).is_some() {
-            eprintln!(
-                "warning: memory tool '{name}' collides with a registered tool; keeping the registered one"
-            );
-            dropped.push(name);
-        } else {
-            registry.register(name.clone(), Arc::from(boxed));
-            tool_names.push(name);
-        }
-    }
-    tool_names.sort();
-    dropped.sort();
-    let slice = memory
-        .session_slice()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    memory.observe(&memory::Observation::RunStart { task });
-    let (items, chars) = slice
-        .as_deref()
-        .map_or((0, 0), |s| (memory::slice_item_count(s), s.chars().count()));
-    let slice_event = with_session(json!({
-        "items": items,
-        "chars": chars,
-        "degraded": Value::Null,
-        "source": source,
-        "memory_tools": tool_names,
-        "memory_tools_dropped": dropped,
-    }));
-    MemoryRun {
-        active: true,
-        registry: Some(registry),
-        tool_names,
-        slice,
-        slice_event,
-    }
-}
-
 /// The engine loop body proper — the renamed former `run_loop_impl`, now
 /// taking an extra `writer` so it can emit per-iteration transcript events.
 /// See [`run_loop_impl`] for the wrapper that opens `writer` and emits
@@ -4820,7 +4304,6 @@ async fn run_loop_body(
     baseline_override: Option<TreeObservation>,
     continuation: Option<&ContinuationInfo>,
     writer: &mut TranscriptWriter,
-    belief: &mut BeliefCheckState,
 ) -> Result<LoopOutcome, StoreError> {
     // Capture the loop-start instant ONCE via the injected clock. Used both
     // for the `wall_clock_start` string on the run record and for the
@@ -4846,25 +4329,6 @@ async fn run_loop_body(
         };
     let tools: &ToolRegistry = conversational_tools.as_ref().unwrap_or(tools);
 
-    // ---- memory seam: run-start sequence (see `crate::memory`) ----
-    // Off means the Memory is never called: every surface stays
-    // byte-identical to an engine without the seam.
-    let memory_run = if config.memory_mode == MemoryMode::Off {
-        None
-    } else {
-        Some(memory_run_start(
-            config.memory.as_ref(),
-            tools,
-            stats,
-            &config.task,
-        ))
-    };
-    let tools: &ToolRegistry = memory_run
-        .as_ref()
-        .and_then(|m| m.registry.as_ref())
-        .unwrap_or(tools);
-    let mut memory_state = memory::MemoryRunState::default();
-
     // Render the system prompt ONCE and reuse verbatim every iteration —
     // the prompt-cache correctness invariant (D9). Answer mode renders its
     // OWN template (`answer_system_prompt.md`): a read-only analyst frame
@@ -4886,14 +4350,6 @@ async fn run_loop_body(
                 .map(ChecksRunner::command_display)
                 .as_deref(),
         )
-    };
-
-    // The session slice is folded in AFTER the template render, so the
-    // tier-1 perfect-spec surface (the templates) is untouched, and it lives
-    // in the system prompt, so compaction can never elide it.
-    let system = match memory_run.as_ref().and_then(|m| m.slice.as_deref()) {
-        Some(slice) => memory::append_session_slice(&system, slice),
-        None => system,
     };
 
     let mut messages = initial_messages;
@@ -5050,7 +4506,6 @@ async fn run_loop_body(
                 // (0 = disabled) — what an A/B experiment reads to prove
                 // the two arms really differ.
                 "compact_threshold_pct": config.compact_threshold_pct,
-                "memory_mode": config.memory_mode.as_str(),
             },
         });
         // `continuation` — a top-level sibling of `resume`, present ONLY on a
@@ -5060,9 +4515,6 @@ async fn run_loop_body(
             obj.insert("continuation".to_string(), c.to_json());
         }
         writer.emit("run_start", run_start);
-        if let Some(m) = &memory_run {
-            writer.emit("memory_slice", m.slice_event.clone());
-        }
     }
 
     // MCP connect reports — re-emitted after `run_start` on EVERY loop
@@ -5601,11 +5053,7 @@ async fn run_loop_body(
         // for nudge-status telemetry if this turn follows a nudge without
         // producing an accepted finish(done).
         let turn_text = turn.text();
-        // Joined when memory is active or an event sink is attached; shared
-        // by `observe(Turn)`, `EngineEvent::AssistantTurn`, and the
-        // belief-check request.
-        let memory_active = memory_run.as_ref().is_some_and(|m| m.active);
-        let reasoning: String = if memory_active || config.event_sink.is_some() {
+        let reasoning: String = if config.event_sink.is_some() {
             turn.content
                 .iter()
                 .filter_map(|b| match b {
@@ -5617,13 +5065,6 @@ async fn run_loop_body(
         } else {
             String::new()
         };
-        if memory_active {
-            config.memory.observe(&memory::Observation::Turn {
-                iteration: stats.iterations,
-                reasoning: &reasoning,
-                text: &turn_text,
-            });
-        }
         if let Some(sink) = &config.event_sink {
             sink.on_event(EngineEvent::AssistantTurn {
                 iteration: stats.iterations,
@@ -5654,23 +5095,6 @@ async fn run_loop_body(
                     // object (e.g. {"MessagesChanged":{"cache_missed_input_tokens":1234}}).
                     "cache_miss_reason": serde_json::to_value(&turn.cache_miss_reason).unwrap_or(Value::Null),
                     "cache_diagnostics": serde_json::to_value(&turn.cache_diagnostics).unwrap_or(Value::Null),
-                }),
-            );
-        }
-        // ---- belief-check outcome: the turn after an injection ----
-        // Emitted right after this turn's `model_response`, before any of
-        // its own belief_check / memory_advice / tool_result events.
-        if let Some(pending) = belief.pending_outcome.take() {
-            let changed = non_finish_call_set(&calls) != pending.suppressed;
-            if changed {
-                stats.memory_belief_actions_changed += 1;
-            }
-            writer.emit(
-                "belief_check_outcome",
-                json!({
-                    "iteration": pending.iteration,
-                    "entry_id": pending.entry_id,
-                    "next_action_changed": changed,
                 }),
             );
         }
@@ -5836,13 +5260,6 @@ async fn run_loop_body(
                     });
                     nudges_fired += 1;
                     stats.nudges_fired += 1;
-                    if memory_run.as_ref().is_some_and(|m| m.active) {
-                        config.memory.observe(&memory::Observation::Correction {
-                            trigger: memory::CorrectionTrigger::Nudge,
-                            iteration: stats.iterations,
-                            detail: &nudge_text,
-                        });
-                    }
                     nudge_awaiting_status = true;
                     if writer.is_enabled() {
                         writer.emit(
@@ -5959,24 +5376,6 @@ async fn run_loop_body(
         // CONTINUES with the remaining calls in the same batch. An
         // unrecognized or missing disposition is likewise fed back as an
         // `is_error=true` result and the batch continues.
-        // ---- belief check (`--memory belief-check`, H-040) ----
-        // The one awaited memory call inside the loop: at most once per
-        // model turn, after `observe(Turn)` and before any call is
-        // dispatched, bounded by BELIEF_CHECK_TIMEOUT and failing open.
-        // `Some((fact, entry_id))` means the whole batch is suppressed.
-        let belief_injection = if config.memory_mode == MemoryMode::BeliefCheck
-            && memory_active
-            && calls.iter().any(|c| c.name != FINISH_TOOL_NAME)
-        {
-            run_belief_check(
-                config, stats, writer, belief, &calls, &turn_text, &reasoning,
-            )
-            .await
-        } else {
-            None
-        };
-        let belief_injected = belief_injection.is_some();
-
         let mut results = Vec::with_capacity(calls.len());
         let mut finish: Option<Disposition> = None;
         // Per-iteration mutation flag — reset before the per-call loop. A
@@ -5984,80 +5383,6 @@ async fn run_loop_body(
         // tree-counter reset) AND clears `last_gate_green`.
         let mut mutated_this_iter: bool = false;
         for call in &calls {
-            // ---- belief-check injection: no call of the turn runs ----
-            // Before everything else on the call — no hashing, no finish
-            // handling, no advice, no before_tool/after_tool — so a
-            // suppressed call is never an observation. Pairing is kept: each
-            // call still gets exactly one tool result.
-            if let Some((fact, entry_id)) = &belief_injection {
-                let content = memory::belief_check_content(fact, entry_id);
-                let result = ToolResult::error(content.clone());
-                if let Some(sink) = &config.event_sink {
-                    sink.on_event(EngineEvent::ToolCallStarted {
-                        iteration: stats.iterations,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        input: call.input.clone(),
-                    });
-                }
-                if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
-                    p.store
-                        .append_event(
-                            &ctx.rid,
-                            Event::ToolCallStarted {
-                                seq: 0,
-                                name: call.name.clone(),
-                                args: call.input.clone(),
-                                call_id: call.id.clone(),
-                            },
-                        )
-                        .await?;
-                    p.store
-                        .append_event(
-                            &ctx.rid,
-                            Event::ToolCallResult {
-                                seq: 0,
-                                name: call.name.clone(),
-                                is_error: true,
-                                summary: result.summary.clone(),
-                                offload_path: None,
-                            },
-                        )
-                        .await?;
-                }
-                if let Some(sink) = &config.event_sink {
-                    sink.on_event(EngineEvent::ToolCallResult {
-                        iteration: stats.iterations,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        summary: result.summary.clone(),
-                        is_error: true,
-                        offload_path: None,
-                        duration_ms: 0,
-                    });
-                }
-                if writer.is_enabled() {
-                    writer.emit(
-                        "tool_result",
-                        json!({
-                            "iteration": stats.iterations,
-                            "call_id": call.id,
-                            "tool_name": call.name,
-                            "is_error": true,
-                            "content": content,
-                            "offload_path": Value::Null,
-                            "duration_ms": 0,
-                        }),
-                    );
-                }
-                results.push(UserBlock::ToolResult {
-                    call_id: call.id.clone(),
-                    content,
-                    is_error: true,
-                });
-                continue;
-            }
-
             // ---- disorientation telemetry (design 08), on the CALL ----
             // Repeated-work signal: hash EVERY dispatched call
             // (`(tool_name, input.to_string())`) into the live set, and —
@@ -6176,30 +5501,6 @@ async fn run_loop_body(
                         }),
                     );
                 }
-                // ---- memory observation (see `Memory::observe`) ----
-                if memory_run.as_ref().is_some_and(|m| m.active) {
-                    let UserBlock::ToolResult {
-                        content, is_error, ..
-                    } = &outcome.result
-                    else {
-                        unreachable!("handle_finish_call always returns a ToolResult");
-                    };
-                    config.memory.observe(&memory::Observation::Finish {
-                        call_id: &call.id,
-                        iteration: stats.iterations,
-                        args: &call.input,
-                        is_error: *is_error,
-                        content,
-                        accepted: outcome.finish.as_ref(),
-                    });
-                    if let Some((trigger, detail)) = finish_correction(&outcome, &call.input) {
-                        config.memory.observe(&memory::Observation::Correction {
-                            trigger,
-                            iteration: stats.iterations,
-                            detail: &detail,
-                        });
-                    }
-                }
                 // Discriminate the two verified-but-rejected outcomes off
                 // `FinishOutcome`, the same shape `invalid_raw` already uses.
                 match outcome.rejection {
@@ -6270,134 +5571,6 @@ async fn run_loop_body(
                 }
                 debug_assert!(answer_schema_streak <= ANSWER_SCHEMA_REJECTION_STREAK_CAP);
             } else {
-                // ---- memory advice (see `crate::memory`) ----
-                // Only when memory is on and not degraded; never for a call
-                // named `finish` (a later finish in the batch lands here).
-                let mut memory_applied: Option<(memory::AppliedMode, String, String)> = None;
-                if let Some(m) = memory_run.as_ref().filter(|m| m.active) {
-                    if m.tool_names.contains(&call.name) {
-                        stats.memory_kb_tool_calls += 1;
-                    }
-                    if call.name != FINISH_TOOL_NAME {
-                        let view = memory::ToolCallView {
-                            name: &call.name,
-                            args: &call.input,
-                        };
-                        let advice = config.memory.before_tool(&view);
-                        if let Some(decision) =
-                            memory::decide(config.memory_mode, &advice, &view, &memory_state)
-                        {
-                            let advised = advice.as_str();
-                            let (fact, entry_id) = match advice {
-                                memory::Advice::Annotate { fact, entry_id }
-                                | memory::Advice::DenyOnce { fact, entry_id } => (fact, entry_id),
-                                memory::Advice::None => {
-                                    unreachable!("decide returns None for Advice::None")
-                                }
-                            };
-                            if writer.is_enabled() {
-                                writer.emit(
-                                    "memory_advice",
-                                    json!({
-                                        "iteration": stats.iterations,
-                                        "call_id": call.id,
-                                        "tool": call.name,
-                                        "entry_id": entry_id,
-                                        "advised": advised,
-                                        "mode_applied": decision.applied.as_str(),
-                                        "reason": decision.reason.as_str(),
-                                    }),
-                                );
-                            }
-                            memory_applied = Some((decision.applied, fact, entry_id));
-                            match decision.applied {
-                                memory::AppliedMode::Annotate => stats.memory_annotations += 1,
-                                memory::AppliedMode::DenyOnce => stats.memory_denies += 1,
-                                memory::AppliedMode::Suppressed => {}
-                            }
-                            if decision.reason == memory::DecisionReason::RetryOfDenied {
-                                stats.memory_deny_overrides += 1;
-                            }
-                        }
-                    }
-                }
-
-                // A denied call is NOT executed and is not an observation:
-                // it skips invoke and the finish-recovery bookkeeping.
-                if let Some((memory::AppliedMode::DenyOnce, fact, entry_id)) = &memory_applied {
-                    let content = memory::deny_content(fact, entry_id);
-                    let result = ToolResult::error(content.clone());
-                    if let Some(sink) = &config.event_sink {
-                        sink.on_event(EngineEvent::ToolCallStarted {
-                            iteration: stats.iterations,
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            input: call.input.clone(),
-                        });
-                    }
-                    if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
-                        p.store
-                            .append_event(
-                                &ctx.rid,
-                                Event::ToolCallStarted {
-                                    seq: 0,
-                                    name: call.name.clone(),
-                                    args: call.input.clone(),
-                                    call_id: call.id.clone(),
-                                },
-                            )
-                            .await?;
-                        p.store
-                            .append_event(
-                                &ctx.rid,
-                                Event::ToolCallResult {
-                                    seq: 0,
-                                    name: call.name.clone(),
-                                    is_error: true,
-                                    summary: result.summary.clone(),
-                                    offload_path: None,
-                                },
-                            )
-                            .await?;
-                    }
-                    if let Some(sink) = &config.event_sink {
-                        sink.on_event(EngineEvent::ToolCallResult {
-                            iteration: stats.iterations,
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            summary: result.summary.clone(),
-                            is_error: true,
-                            offload_path: None,
-                            duration_ms: 0,
-                        });
-                    }
-                    if writer.is_enabled() {
-                        writer.emit(
-                            "tool_result",
-                            json!({
-                                "iteration": stats.iterations,
-                                "call_id": call.id,
-                                "tool_name": call.name,
-                                "is_error": true,
-                                "content": content,
-                                "offload_path": Value::Null,
-                                "duration_ms": 0,
-                            }),
-                        );
-                    }
-                    results.push(UserBlock::ToolResult {
-                        call_id: call.id.clone(),
-                        content,
-                        is_error: true,
-                    });
-                    memory_state.denied_entry_ids.insert(entry_id.clone());
-                    memory_state
-                        .denied_calls
-                        .push((call.name.clone(), call.input.clone()));
-                    memory_state.denies += 1;
-                    continue;
-                }
-
                 // Non-finish tool call: append ToolCallStarted before invoke,
                 // ToolCallResult after invoke (log-then-snapshot discipline).
                 if let Some(sink) = &config.event_sink {
@@ -6463,35 +5636,7 @@ async fn run_loop_body(
                     });
                 }
 
-                let mut content = render_tool_result(&result);
-                // ---- memory observation (see `Memory::after_tool`) ----
-                // Same activity condition as the advice site; never for
-                // `finish`, and a denied call never reaches here.
-                if call.name != FINISH_TOOL_NAME && memory_run.as_ref().is_some_and(|m| m.active) {
-                    config.memory.after_tool(
-                        &memory::ToolCallView {
-                            name: &call.name,
-                            args: &call.input,
-                        },
-                        &memory::ToolResultView {
-                            call_id: &call.id,
-                            iteration: stats.iterations,
-                            is_error: result.is_error,
-                            content: &content,
-                            duration_ms: Some(duration_ms),
-                        },
-                    );
-                    if call.name == "run_checks" && result.is_error {
-                        config.memory.observe(&memory::Observation::Correction {
-                            trigger: memory::CorrectionTrigger::GateRed,
-                            iteration: stats.iterations,
-                            detail: &content,
-                        });
-                    }
-                }
-                if let Some((memory::AppliedMode::Annotate, fact, entry_id)) = &memory_applied {
-                    content = format!("{content}\n\n{}", memory::annotation_block(fact, entry_id));
-                }
+                let content = render_tool_result(&result);
                 if writer.is_enabled() {
                     writer.emit(
                         "tool_result",
@@ -6619,15 +5764,12 @@ async fn run_loop_body(
 
         // End-of-iteration tree-counter update — reached only when `finish`
         // was None. Reset wins over increment when a mutation and the
-        // per-iteration tick collide. A belief-check-injected turn ran no
-        // call, so it leaves the counter exactly as it was.
-        if !belief_injected {
-            if mutated_this_iter {
-                iters_since_tree_change = 0;
-                stats.mutating_iters += 1;
-            } else {
-                iters_since_tree_change += 1;
-            }
+        // per-iteration tick collide.
+        if mutated_this_iter {
+            iters_since_tree_change = 0;
+            stats.mutating_iters += 1;
+        } else {
+            iters_since_tree_change += 1;
         }
         stats.iters_since_tree_change_at_exit = iters_since_tree_change;
         // Peak update BEFORE the trip check: the green-static trip resets the
@@ -6642,11 +5784,8 @@ async fn run_loop_body(
         // `StopPolicy::RequireFinish` is active.
         // A RED gate (`last_gate_green == false`) MUST NOT trip — that case
         // falls through unchanged to the existing MaxIterations cap.
-        // A belief-check-injected turn neither nudges nor trips the
-        // FinishDiscipline terminal: the model has a correction to act on.
         if config.stop_policy == StopPolicy::RequireFinish
             && config.max_nudges > 0
-            && !belief_injected
             && last_gate_green
             && iters_since_tree_change >= config.static_tree_k
         {
@@ -6664,13 +5803,6 @@ async fn run_loop_body(
                     content.push(UserBlock::Text(nudge_text.clone()));
                     nudges_fired += 1;
                     stats.nudges_fired += 1;
-                    if memory_run.as_ref().is_some_and(|m| m.active) {
-                        config.memory.observe(&memory::Observation::Correction {
-                            trigger: memory::CorrectionTrigger::Nudge,
-                            iteration: stats.iterations,
-                            detail: &nudge_text,
-                        });
-                    }
                     if writer.is_enabled() {
                         writer.emit(
                             "harness_message",
@@ -7300,32 +6432,14 @@ async fn resume_impl(
         compaction_pre_reasoning_chars_sum: 0,
         compaction_pre_reasoning_turns: 0,
         post_compaction_reasoning_chars: Vec::new(),
-        memory_annotations: 0,
-        memory_denies: 0,
-        memory_kb_tool_calls: 0,
-        memory_deny_overrides: 0,
-        memory_degraded: None,
         mcp_tool_calls: 0,
         mcp_tool_call_errors: 0,
-        memory_events_sent: 0,
-        memory_events_failed: 0,
-        memory_events_capped: 0,
-        memory_digests_sent: 0,
-        memory_digests_failed: 0,
         cache_miss_model_changed: 0,
         cache_miss_system_changed: 0,
         cache_miss_tools_changed: 0,
         cache_miss_messages_changed: 0,
         cache_miss_other: 0,
         cache_missed_input_tokens: 0,
-        memory_belief_eligible_turns: 0,
-        memory_belief_checks: 0,
-        memory_belief_injections: 0,
-        memory_belief_suppressed_calls: 0,
-        memory_belief_timeouts: 0,
-        memory_belief_errors: 0,
-        memory_belief_actions_changed: 0,
-        memory_belief_wait_ms: 0,
     };
 
     // Load the checkpoint. Return UnknownRunId immediately — no backend call —
@@ -7512,11 +6626,9 @@ mod tests {
         render_tool_result, resolve_compact_trigger, resume, retry_delay, run, run_id,
         run_persisted, should_compact, token_budget_breached,
     };
-    use super::{finish_correction, handle_finish_call};
     use crate::exec::{
         ChangeEvidence, ChangeObserver, CheckCommand, CheckReport, ChecksRunner, TreeObservation,
     };
-    use crate::memory::CorrectionTrigger;
     use crate::model::ModelBackend;
     use crate::model::{
         AssistantTurn, BackendError, ContentBlock, MaxTokensSource, Message, OutputCapResolution,
@@ -9123,32 +8235,14 @@ mod tests {
             compaction_pre_reasoning_chars_sum: 0,
             compaction_pre_reasoning_turns: 0,
             post_compaction_reasoning_chars: Vec::new(),
-            memory_annotations: 0,
-            memory_denies: 0,
-            memory_kb_tool_calls: 0,
-            memory_deny_overrides: 0,
-            memory_degraded: None,
             mcp_tool_calls: 0,
             mcp_tool_call_errors: 0,
-            memory_events_sent: 0,
-            memory_events_failed: 0,
-            memory_events_capped: 0,
-            memory_digests_sent: 0,
-            memory_digests_failed: 0,
             cache_miss_model_changed: 0,
             cache_miss_system_changed: 0,
             cache_miss_tools_changed: 0,
             cache_miss_messages_changed: 0,
             cache_miss_other: 0,
             cache_missed_input_tokens: 0,
-            memory_belief_eligible_turns: 0,
-            memory_belief_checks: 0,
-            memory_belief_injections: 0,
-            memory_belief_suppressed_calls: 0,
-            memory_belief_timeouts: 0,
-            memory_belief_errors: 0,
-            memory_belief_actions_changed: 0,
-            memory_belief_wait_ms: 0,
         };
         let printed = format!("{a:?}");
         assert!(printed.contains("RunStats"));
@@ -16423,32 +15517,14 @@ mod tests {
             compaction_pre_reasoning_chars_sum: 0,
             compaction_pre_reasoning_turns: 0,
             post_compaction_reasoning_chars: Vec::new(),
-            memory_annotations: 0,
-            memory_denies: 0,
-            memory_kb_tool_calls: 0,
-            memory_deny_overrides: 0,
-            memory_degraded: None,
             mcp_tool_calls: 0,
             mcp_tool_call_errors: 0,
-            memory_events_sent: 0,
-            memory_events_failed: 0,
-            memory_events_capped: 0,
-            memory_digests_sent: 0,
-            memory_digests_failed: 0,
             cache_miss_model_changed: 0,
             cache_miss_system_changed: 0,
             cache_miss_tools_changed: 0,
             cache_miss_messages_changed: 0,
             cache_miss_other: 0,
             cache_missed_input_tokens: 0,
-            memory_belief_eligible_turns: 0,
-            memory_belief_checks: 0,
-            memory_belief_injections: 0,
-            memory_belief_suppressed_calls: 0,
-            memory_belief_timeouts: 0,
-            memory_belief_errors: 0,
-            memory_belief_actions_changed: 0,
-            memory_belief_wait_ms: 0,
         }
     }
 
@@ -17124,14 +16200,7 @@ mod tests {
                 verification: Verification::NoChecksConfigured,
                 change: ChangeEvidence::TreeUnchanged,
             }));
-        emit_run_end(
-            &mut writer,
-            &result,
-            &zero_stats(),
-            Some("task:1"),
-            None,
-            crate::memory::MemoryMode::Off,
-        );
+        emit_run_end(&mut writer, &result, &zero_stats(), Some("task:1"), None);
         drop(writer);
 
         let lines = read_transcript_lines(&path);
@@ -17158,14 +16227,7 @@ mod tests {
                 verification: Verification::NoChecksConfigured,
                 change: ChangeEvidence::TreeChanged,
             }));
-        emit_run_end(
-            &mut writer,
-            &result,
-            &zero_stats(),
-            None,
-            None,
-            crate::memory::MemoryMode::Off,
-        );
+        emit_run_end(&mut writer, &result, &zero_stats(), None, None);
         drop(writer);
 
         let lines = read_transcript_lines(&path);
@@ -17191,14 +16253,7 @@ mod tests {
                           output-token cap) before any tool call; raise --max-tokens"
                     .to_string(),
             }));
-        emit_run_end(
-            &mut writer,
-            &result,
-            &zero_stats(),
-            None,
-            None,
-            crate::memory::MemoryMode::Off,
-        );
+        emit_run_end(&mut writer, &result, &zero_stats(), None, None);
         drop(writer);
 
         let lines = read_transcript_lines(&path);
@@ -18387,14 +17442,7 @@ mod tests {
                 verification: Verification::NoChecksConfigured,
                 change: ChangeEvidence::TreeUnchanged,
             }));
-        emit_run_end(
-            &mut writer,
-            &result,
-            &zero_stats(),
-            Some("task:1"),
-            None,
-            crate::memory::MemoryMode::Off,
-        );
+        emit_run_end(&mut writer, &result, &zero_stats(), Some("task:1"), None);
         drop(writer);
 
         let violation = read_transcript_lines(&path)
@@ -18426,7 +17474,6 @@ mod tests {
             &zero_stats(),
             Some("task:1"),
             Some(&schema),
-            crate::memory::MemoryMode::Off,
         );
         drop(writer);
 
@@ -18458,14 +17505,7 @@ mod tests {
                 change: ChangeEvidence::TreeUnchanged,
             }));
         let schema = verdict_schema();
-        emit_run_end(
-            &mut writer,
-            &result,
-            &zero_stats(),
-            None,
-            Some(&schema),
-            crate::memory::MemoryMode::Off,
-        );
+        emit_run_end(&mut writer, &result, &zero_stats(), None, Some(&schema));
         drop(writer);
 
         let lines = read_transcript_lines(&path);
@@ -21244,63 +20284,6 @@ mod tests {
         }
     }
 
-    /// AC3: which handled `finish` outcomes are harness corrections.
-    #[tokio::test]
-    async fn finish_correction_table() {
-        type Case<'a> = (
-            serde_json::Value,
-            Option<&'a ChecksRunner>,
-            Option<(CorrectionTrigger, String)>,
-        );
-        let ctx = ToolCtx::stub();
-        let baseline = observed("?? a");
-        let failing = failing_runner();
-        let passing = passing_runner();
-        let cases: Vec<Case<'_>> = vec![
-            (
-                serde_json::json!({"disposition": "done", "summary": "all set"}),
-                Some(&failing),
-                Some((
-                    CorrectionTrigger::ClaimRejected,
-                    "finish(done): all set".into(),
-                )),
-            ),
-            (
-                serde_json::json!({"disposition": "already_satisfied", "reason": "r"}),
-                Some(&failing),
-                Some((
-                    CorrectionTrigger::ClaimRejected,
-                    "finish(already_satisfied): r".into(),
-                )),
-            ),
-            (
-                serde_json::json!({"disposition": "done", "summary": "nothing"}),
-                Some(&passing),
-                Some((CorrectionTrigger::NoChange, no_change_rejection_content())),
-            ),
-            (
-                serde_json::json!({"disposition": "done", "summary": "ok"}),
-                None,
-                None,
-            ),
-            (serde_json::json!({"disposition": "complete"}), None, None),
-            (
-                serde_json::json!({"disposition": "blocked", "decision_needed": "q"}),
-                None,
-                None,
-            ),
-        ];
-        for (i, (input, checks, expected)) in cases.into_iter().enumerate() {
-            // Case 2 (no_change) sees an identical tree; the accepted `done`
-            // sees a changed one.
-            let current = if i == 2 { "?? a" } else { "?? a\n?? b" };
-            let stub = StubChangeObserver::new(vec![observed(current)]);
-            let outcome =
-                handle_finish_call("cf", &input, checks, None, &baseline, &stub, &ctx).await;
-            assert_eq!(finish_correction(&outcome, &input), expected, "case {i}");
-        }
-    }
-
     fn unobserved(reason: &str) -> TreeObservation {
         TreeObservation::Unobservable {
             reason: reason.to_string(),
@@ -21802,2213 +20785,6 @@ mod tests {
         assert_eq!(stub.calls(), 2);
     }
 
-    // ---- memory seam (crate::memory; design 11, phase 1) ----------------
-
-    mod memory_seam {
-        use super::*;
-        use crate::engine::MEMORY_FLUSH_TIMEOUT;
-        use crate::memory::{
-            Advice, MEMORY_SLICE_HEADING, Memory, MemoryFlush, MemoryMode, Observation,
-            ToolCallView, ToolResultView, annotation_block, append_session_slice, deny_content,
-        };
-        use crate::task_spec::{FileToModify, TaskSpec};
-        use serde_json::{Value, json};
-        use std::collections::VecDeque;
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use std::time::Instant;
-
-        const SLICE: &str = "Known gotchas for p from the KB (each replaces an earlier wrong belief):\n- use nextest [observed; kb-1]\n- no fixer hooks [observed; kb-2]\n";
-
-        /// A named test tool that returns a fixed summary and counts runs.
-        struct TestTool {
-            name: String,
-            description: String,
-            output: String,
-            runs: Arc<AtomicU32>,
-        }
-
-        impl TestTool {
-            fn new(name: &str, description: &str, output: &str) -> Self {
-                Self {
-                    name: name.into(),
-                    description: description.into(),
-                    output: output.into(),
-                    runs: Arc::new(AtomicU32::new(0)),
-                }
-            }
-        }
-
-        #[async_trait]
-        impl Tool for TestTool {
-            fn name(&self) -> &str {
-                &self.name
-            }
-            fn schema(&self) -> Value {
-                json!({
-                    "name": self.name,
-                    "description": self.description,
-                    "input_schema": { "type": "object" },
-                })
-            }
-            async fn run(&self, _input: Value, _ctx: &ToolCtx) -> ToolResult {
-                self.runs.fetch_add(1, Ordering::SeqCst);
-                ToolResult::ok(self.output.clone())
-            }
-        }
-
-        #[derive(Default)]
-        struct Counters {
-            degraded: AtomicU32,
-            label: AtomicU32,
-            tools: AtomicU32,
-            slice: AtomicU32,
-            before: AtomicU32,
-            after: AtomicU32,
-            flush: AtomicU32,
-            observe: AtomicU32,
-        }
-
-        /// One `after_tool` observation:
-        /// `(name, call_id, iteration, is_error, content, duration_ms)`.
-        type Observed = (String, String, u32, bool, String, Option<u64>);
-
-        type AdviceFn = Box<dyn Fn(&ToolCallView) -> Advice + Send + Sync>;
-
-        /// A scriptable in-test memory counting every method call.
-        pub(super) struct FakeMemory {
-            counters: Arc<Counters>,
-            slice: Option<String>,
-            degraded: Option<String>,
-            label: String,
-            /// `(name, description, output, runs)` per memory tool.
-            tools: Vec<(String, String, String, Arc<AtomicU32>)>,
-            advice: AdviceFn,
-            observed: Arc<Mutex<Vec<Observed>>>,
-            /// Every `observe` and `after_tool`, in call order, rendered.
-            log: Arc<Mutex<Vec<String>>>,
-            /// What `flush` returns; `None` means it never resolves.
-            flush_result: Option<MemoryFlush>,
-            /// What each `belief_check` returns, front first; an empty
-            /// queue returns `None` (the trait default).
-            belief_outcomes: Mutex<VecDeque<Option<crate::memory::BeliefCheckOutcome>>>,
-            /// `belief_check` calls.
-            belief_calls: AtomicU32,
-            /// Every `belief_check` request, in order.
-            belief_requests: Mutex<Vec<crate::memory::BeliefCheckRequest>>,
-            /// `belief_check` never resolves (exercises the engine bound).
-            belief_hang: bool,
-        }
-
-        impl FakeMemory {
-            pub(super) fn new() -> Self {
-                Self {
-                    counters: Arc::new(Counters::default()),
-                    slice: None,
-                    degraded: None,
-                    label: "fake".into(),
-                    tools: Vec::new(),
-                    advice: Box::new(|_| Advice::None),
-                    observed: Arc::new(Mutex::new(Vec::new())),
-                    log: Arc::new(Mutex::new(Vec::new())),
-                    flush_result: Some(MemoryFlush::default()),
-                    belief_outcomes: Mutex::new(VecDeque::new()),
-                    belief_calls: AtomicU32::new(0),
-                    belief_requests: Mutex::new(Vec::new()),
-                    belief_hang: false,
-                }
-            }
-            pub(super) fn beliefs(
-                self,
-                outcomes: impl IntoIterator<Item = Option<crate::memory::BeliefCheckOutcome>>,
-            ) -> Self {
-                self.belief_outcomes.lock().unwrap().extend(outcomes);
-                self
-            }
-            fn flush_result(mut self, r: Option<MemoryFlush>) -> Self {
-                self.flush_result = r;
-                self
-            }
-            pub(super) fn slice(mut self, s: &str) -> Self {
-                self.slice = Some(s.into());
-                self
-            }
-            fn degraded(mut self, s: &str) -> Self {
-                self.degraded = Some(s.into());
-                self
-            }
-            fn tool(mut self, name: &str, description: &str, output: &str) -> Self {
-                self.tools.push((
-                    name.into(),
-                    description.into(),
-                    output.into(),
-                    Arc::new(AtomicU32::new(0)),
-                ));
-                self
-            }
-            pub(super) fn advice(
-                mut self,
-                f: impl Fn(&ToolCallView) -> Advice + Send + Sync + 'static,
-            ) -> Self {
-                self.advice = Box::new(f);
-                self
-            }
-            fn tool_runs(&self, i: usize) -> Arc<AtomicU32> {
-                Arc::clone(&self.tools[i].3)
-            }
-        }
-
-        impl Memory for FakeMemory {
-            fn session_slice(&self) -> Option<String> {
-                self.counters.slice.fetch_add(1, Ordering::SeqCst);
-                self.slice.clone()
-            }
-            fn before_tool(&self, call: &ToolCallView) -> Advice {
-                self.counters.before.fetch_add(1, Ordering::SeqCst);
-                (self.advice)(call)
-            }
-            fn tools(&self) -> Vec<Box<dyn Tool>> {
-                self.counters.tools.fetch_add(1, Ordering::SeqCst);
-                self.tools
-                    .iter()
-                    .map(|(n, d, o, runs)| {
-                        Box::new(TestTool {
-                            name: n.clone(),
-                            description: d.clone(),
-                            output: o.clone(),
-                            runs: Arc::clone(runs),
-                        }) as Box<dyn Tool>
-                    })
-                    .collect()
-            }
-            fn degraded(&self) -> Option<String> {
-                self.counters.degraded.fetch_add(1, Ordering::SeqCst);
-                self.degraded.clone()
-            }
-            fn label(&self) -> String {
-                self.counters.label.fetch_add(1, Ordering::SeqCst);
-                self.label.clone()
-            }
-            fn observe(&self, observation: &Observation<'_>) {
-                self.counters.observe.fetch_add(1, Ordering::SeqCst);
-                let entry = match observation {
-                    Observation::RunStart { task } => format!("run_start:{task}"),
-                    Observation::Turn {
-                        iteration,
-                        reasoning,
-                        text,
-                    } => format!("turn:{iteration}:{reasoning}:{text}"),
-                    Observation::Finish {
-                        call_id,
-                        iteration,
-                        is_error,
-                        accepted,
-                        ..
-                    } => {
-                        let accepted = match accepted {
-                            None => "none",
-                            Some(Disposition::Done { .. }) => "done",
-                            Some(Disposition::AlreadySatisfied { .. }) => "already_satisfied",
-                            Some(Disposition::Blocked { .. }) => "blocked",
-                            Some(Disposition::Failed { .. }) => "failed",
-                            Some(Disposition::Answer { .. }) => "answer",
-                        };
-                        format!("finish:{call_id}:{iteration}:{is_error}:{accepted}")
-                    }
-                    Observation::Correction {
-                        trigger,
-                        iteration,
-                        detail,
-                    } => format!("correction:{}:{iteration}:{detail}", trigger.as_str()),
-                };
-                self.log.lock().unwrap().push(entry);
-            }
-            fn after_tool(&self, call: &ToolCallView, result: &ToolResultView) {
-                self.counters.after.fetch_add(1, Ordering::SeqCst);
-                self.log.lock().unwrap().push(format!(
-                    "after:{}:{}:{}",
-                    call.name, result.iteration, result.is_error
-                ));
-                self.observed.lock().unwrap().push((
-                    call.name.to_string(),
-                    result.call_id.to_string(),
-                    result.iteration,
-                    result.is_error,
-                    result.content.to_string(),
-                    result.duration_ms,
-                ));
-            }
-            fn flush(&self) -> Pin<Box<dyn Future<Output = MemoryFlush> + Send + '_>> {
-                self.counters.flush.fetch_add(1, Ordering::SeqCst);
-                match self.flush_result {
-                    Some(r) => Box::pin(std::future::ready(r)),
-                    None => Box::pin(std::future::pending()),
-                }
-            }
-            fn belief_check(
-                &self,
-                request: crate::memory::BeliefCheckRequest,
-            ) -> Pin<Box<dyn Future<Output = Option<crate::memory::BeliefCheckOutcome>> + Send + '_>>
-            {
-                self.belief_calls.fetch_add(1, Ordering::SeqCst);
-                self.belief_requests.lock().unwrap().push(request);
-                if self.belief_hang {
-                    return Box::pin(std::future::pending());
-                }
-                let next = self.belief_outcomes.lock().unwrap().pop_front().flatten();
-                Box::pin(std::future::ready(next))
-            }
-        }
-
-        fn deny(fact: &str, entry_id: &str) -> Advice {
-            Advice::DenyOnce {
-                fact: fact.into(),
-                entry_id: entry_id.into(),
-            }
-        }
-
-        fn annotate(fact: &str, entry_id: &str) -> Advice {
-            Advice::Annotate {
-                fact: fact.into(),
-                entry_id: entry_id.into(),
-            }
-        }
-
-        fn finish_blocked(id: &str) -> AssistantTurn {
-            finish_call(
-                id,
-                json!({"disposition": "blocked", "decision_needed": "q"}),
-            )
-        }
-
-        fn one_call(id: &str, name: &str, input: Value) -> AssistantTurn {
-            turn_with(vec![tool_call(id, name, input)], StopReason::ToolUse)
-        }
-
-        fn echo_script() -> Vec<AssistantTurn> {
-            vec![
-                one_call("c1", "echo", json!({"i": 1})),
-                finish_blocked("cf"),
-            ]
-        }
-
-        fn spec_task() -> String {
-            prompt::render_task_prompt_from_spec(&TaskSpec {
-                title: "Add a thing".into(),
-                description: "Do the thing.".into(),
-                acceptance_criteria: vec!["the thing exists".into(), "the gate is green".into()],
-                files_to_modify: vec![FileToModify {
-                    path: "src/lib.rs".into(),
-                    change: "add the thing".into(),
-                }],
-                gate_command: "cargo test".into(),
-            })
-        }
-
-        /// Run `script` on `tools` with `config`, returning the result, the
-        /// backend and the transcript lines (empty when no transcript).
-        async fn go(
-            script: Vec<AssistantTurn>,
-            tools: &ToolRegistry,
-            config: &RunConfig,
-        ) -> (RunResult, MockBackend, Vec<Value>) {
-            let backend = MockBackend::from_turns(script);
-            let ctx = ToolCtx::stub();
-            let result = run(&backend, tools, &ctx, config).await;
-            let lines = config
-                .transcript
-                .as_ref()
-                .map(|t| read_transcript_lines(&t.path))
-                .unwrap_or_default();
-            (result, backend, lines)
-        }
-
-        fn events_named<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
-            lines.iter().filter(|l| l["event"] == event).collect()
-        }
-
-        fn advice_for<'a>(lines: &'a [Value], call_id: &str) -> &'a Value {
-            lines
-                .iter()
-                .find(|l| l["event"] == "memory_advice" && l["call_id"] == call_id)
-                .unwrap_or_else(|| panic!("no memory_advice for {call_id}"))
-        }
-
-        fn index_of(lines: &[Value], event: &str, call_id: &str) -> usize {
-            lines
-                .iter()
-                .position(|l| l["event"] == event && l["call_id"] == call_id)
-                .unwrap_or_else(|| panic!("no {event} for {call_id}"))
-        }
-
-        /// The fed-back `ToolResult` block for `call_id`, across every request.
-        fn fed_back(backend: &MockBackend, call_id: &str) -> (String, bool) {
-            for history in backend.messages_seen().iter().rev() {
-                for m in history {
-                    if let Message::User { content } = m {
-                        for b in content {
-                            if let UserBlock::ToolResult {
-                                call_id: id,
-                                content,
-                                is_error,
-                            } = b
-                                && id == call_id
-                            {
-                                return (content.clone(), *is_error);
-                            }
-                        }
-                    }
-                }
-            }
-            panic!("no fed-back result for {call_id}");
-        }
-
-        fn assert_advice(line: &Value, advised: &str, applied: &str, reason: &str) {
-            assert_eq!(line["advised"], advised, "{line}");
-            assert_eq!(line["mode_applied"], applied, "{line}");
-            assert_eq!(line["reason"], reason, "{line}");
-        }
-
-        fn run_end_stats(lines: &[Value]) -> &Value {
-            &lines.last().expect("lines")["stats"]
-        }
-
-        /// `--memory belief-check` (H-040): the pre-dispatch KB check.
-        mod belief_check {
-            use super::*;
-            use crate::engine::{
-                BeliefCheckState, belief_decision, call_hash, render_run_end_stats,
-            };
-            use crate::memory::{
-                BELIEF_CHECK_MARKER, BeliefCheckMatch, BeliefCheckOutcome, BeliefCheckResponse,
-                belief_check_content,
-            };
-            use std::collections::BTreeSet;
-
-            const FACT: &str = "Push feature branches to origin.";
-
-            #[allow(clippy::unnecessary_wraps)]
-            fn response(matches: Vec<(&str, f64)>, reason: &str) -> Option<BeliefCheckOutcome> {
-                Some(BeliefCheckOutcome::Response(BeliefCheckResponse {
-                    matches: matches
-                        .into_iter()
-                        .map(|(entry_id, score)| BeliefCheckMatch {
-                            entry_id: entry_id.into(),
-                            score,
-                            corrected_fact: format!("  {FACT}  "),
-                        })
-                        .collect(),
-                    threshold: 0.85,
-                    matcher_version: "1".into(),
-                    reason: reason.into(),
-                    candidates: 3,
-                    scored: 3,
-                }))
-            }
-
-            fn hit(entry_id: &str) -> Option<BeliefCheckOutcome> {
-                response(vec![(entry_id, 0.95), ("kb-77", 0.99)], "checked")
-            }
-
-            fn below() -> Option<BeliefCheckOutcome> {
-                response(vec![("kb-9", 0.5)], "checked")
-            }
-
-            fn bash(id: &str, c: &str) -> ContentBlock {
-                tool_call(id, "bash", cmd(c))
-            }
-
-            fn turn(blocks: Vec<ContentBlock>) -> AssistantTurn {
-                turn_with(blocks, StopReason::ToolUse)
-            }
-
-            fn done(id: &str) -> ContentBlock {
-                tool_call(
-                    id,
-                    FINISH_TOOL_NAME,
-                    json!({"disposition": "done", "summary": "ok"}),
-                )
-            }
-
-            fn event_keys() -> BTreeSet<String> {
-                [
-                    "event",
-                    "ts",
-                    "elapsed_ms",
-                    "iteration",
-                    "entry_id",
-                    "score",
-                    "threshold",
-                    "matcher_version",
-                    "injected",
-                    "suppressed_reason",
-                    "kb_reason",
-                    "suppressed_calls",
-                    "suppressed_call_ids",
-                    "candidates",
-                    "scored",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect()
-            }
-
-            fn keys(v: &Value) -> BTreeSet<String> {
-                v.as_object().unwrap().keys().cloned().collect()
-            }
-
-            const BELIEF_STAT_KEYS: [&str; 8] = [
-                "memory_belief_eligible_turns",
-                "memory_belief_checks",
-                "memory_belief_injections",
-                "memory_belief_suppressed_calls",
-                "memory_belief_timeouts",
-                "memory_belief_errors",
-                "memory_belief_actions_changed",
-                "memory_belief_wait_ms",
-            ];
-
-            /// Run `script` under belief-check with `fake`, a bash tool and a
-            /// transcript.
-            async fn belief_run(
-                script: Vec<AssistantTurn>,
-                fake: &Arc<FakeMemory>,
-                max_iterations: u32,
-            ) -> (RunResult, MockBackend, Vec<Value>, Arc<AtomicU32>) {
-                let dir = TempDir::new().expect("tempdir");
-                let (tools, runs) = registry_with_bash();
-                let config = RunConfig::new("do the task", max_iterations)
-                    .with_memory(Arc::clone(fake) as Arc<dyn Memory>, MemoryMode::BeliefCheck)
-                    .with_transcript(dir.path().join("t.jsonl"), "t");
-                let (res, backend, lines) = go(script, &tools, &config).await;
-                (res, backend, lines, runs)
-            }
-
-            fn tool_results_for<'a>(lines: &'a [Value], call_id: &str) -> Vec<&'a Value> {
-                lines
-                    .iter()
-                    .filter(|l| l["event"] == "tool_result" && l["call_id"] == call_id)
-                    .collect()
-            }
-
-            fn outcome_changed(lines: &[Value]) -> Value {
-                let outcomes = events_named(lines, "belief_check_outcome");
-                assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-                assert_eq!(
-                    keys(outcomes[0]),
-                    [
-                        "event",
-                        "ts",
-                        "elapsed_ms",
-                        "iteration",
-                        "entry_id",
-                        "next_action_changed"
-                    ]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-                );
-                outcomes[0]["next_action_changed"].clone()
-            }
-
-            #[test]
-            fn belief_decision_table() {
-                let decide = |o: Option<BeliefCheckOutcome>, window: bool| {
-                    belief_decision(o.unwrap(), |_| window)
-                };
-                let d = decide(Some(BeliefCheckOutcome::Timeout), false);
-                assert_eq!(
-                    (d.injected, d.suppressed_reason, d.kb_reason, d.response),
-                    (false, Some("timeout"), None, None)
-                );
-                let d = decide(Some(BeliefCheckOutcome::Error("x".into())), false);
-                assert_eq!((d.injected, d.suppressed_reason), (false, Some("error")));
-                assert!(d.response.is_none());
-                let d = decide(hit("kb-1"), false);
-                assert_eq!((d.injected, d.suppressed_reason), (true, None));
-                let d = decide(hit("kb-1"), true);
-                assert_eq!((d.injected, d.suppressed_reason), (false, Some("window")));
-                // At the threshold injects; any reason with an injectable top
-                // injects.
-                let d = decide(response(vec![("kb-1", 0.85)], "warming"), false);
-                assert_eq!((d.injected, d.suppressed_reason), (true, None));
-                let d = decide(below(), false);
-                assert_eq!(d.suppressed_reason, Some("below_threshold"));
-                let d = decide(response(vec![], "checked"), false);
-                assert_eq!(d.suppressed_reason, Some("below_threshold"));
-                // matches[1..] never inject.
-                let d = decide(
-                    response(vec![("kb-1", 0.1), ("kb-2", 0.99)], "checked"),
-                    false,
-                );
-                assert_eq!(d.suppressed_reason, Some("below_threshold"));
-                let d = decide(response(vec![], "no-embedder"), false);
-                assert_eq!(
-                    (d.suppressed_reason, d.kb_reason.as_deref()),
-                    (Some("kb_reason"), Some("no-embedder"))
-                );
-                let d = decide(response(vec![("kb-1", 0.2)], "timeout"), false);
-                assert_eq!(
-                    (d.suppressed_reason, d.kb_reason.as_deref()),
-                    (Some("kb_reason"), Some("timeout"))
-                );
-            }
-
-            #[test]
-            fn window_state_and_call_hash() {
-                let mut state = BeliefCheckState::default();
-                assert!(!state.in_window("kb-1", 2, 0));
-                state.windows.insert("kb-1".into(), (1, 0));
-                assert!(state.in_window("kb-1", 2, 0));
-                assert!(state.in_window("kb-1", 10, 0));
-                assert!(!state.in_window("kb-1", 11, 0));
-                assert!(!state.in_window("kb-1", 2, 1));
-                assert!(!state.in_window("kb-2", 2, 0));
-                assert_eq!(call_hash("bash", &cmd("a")), call_hash("bash", &cmd("a")));
-                assert_ne!(call_hash("bash", &cmd("a")), call_hash("bash", &cmd("b")));
-                assert_ne!(call_hash("bash", &cmd("a")), call_hash("echo", &cmd("a")));
-            }
-
-            #[test]
-            fn run_end_stats_carry_belief_keys_only_in_belief_check_mode() {
-                let base = render_run_end_stats(&zero_stats(), MemoryMode::Off);
-                for mode in [MemoryMode::Off, MemoryMode::Annotate, MemoryMode::DenyOnce] {
-                    assert_eq!(render_run_end_stats(&zero_stats(), mode), base);
-                }
-                let mut stats = zero_stats();
-                stats.memory_belief_wait_ms = 7;
-                stats.memory_belief_checks = 2;
-                let belief = render_run_end_stats(&stats, MemoryMode::BeliefCheck);
-                let added: Vec<String> = keys(&belief).difference(&keys(&base)).cloned().collect();
-                let mut expected: Vec<String> =
-                    BELIEF_STAT_KEYS.iter().map(|k| (*k).to_string()).collect();
-                expected.sort();
-                assert_eq!(added, expected);
-                assert_eq!(belief["memory_belief_wait_ms"], 7);
-                assert_eq!(belief["memory_belief_checks"], 2);
-                let ordered: Vec<&String> = belief.as_object().unwrap().keys().collect();
-                assert_eq!(ordered.len(), keys(&base).len() + 8);
-            }
-
-            // AC-7, AC-16: the other modes never call belief_check and stay
-            // byte-identical to a run whose queue would not inject.
-            #[tokio::test]
-            async fn other_modes_never_check_and_stay_identical() {
-                let script = || {
-                    vec![
-                        turn(vec![bash("c1", "git push mirror")]),
-                        finish_blocked("cf"),
-                    ]
-                };
-                for mode in [MemoryMode::Off, MemoryMode::Annotate, MemoryMode::DenyOnce] {
-                    let dir = TempDir::new().expect("tempdir");
-                    let (tools, _) = registry_with_bash();
-                    let armed = Arc::new(FakeMemory::new().beliefs([hit("kb-1"), hit("kb-1")]));
-                    let empty = Arc::new(FakeMemory::new());
-                    let run_with = |fake: &Arc<FakeMemory>, name: &str| {
-                        RunConfig::new("do the task", 5)
-                            .with_memory(Arc::clone(fake) as Arc<dyn Memory>, mode)
-                            .with_transcript(dir.path().join(name), "t")
-                    };
-                    let (_, a, lines) = go(script(), &tools, &run_with(&armed, "a.jsonl")).await;
-                    let (_, b, _) = go(script(), &tools, &run_with(&empty, "b.jsonl")).await;
-                    assert_eq!(armed.belief_calls.load(Ordering::SeqCst), 0, "{mode:?}");
-                    assert_eq!(a.systems_seen(), b.systems_seen());
-                    assert_eq!(a.messages_seen(), b.messages_seen());
-                    assert_eq!(a.tools_seen(), b.tools_seen());
-                    assert!(events_named(&lines, "belief_check").is_empty());
-                    assert!(events_named(&lines, "belief_check_outcome").is_empty());
-                    let end = run_end_stats(&lines);
-                    assert!(
-                        keys(end).iter().all(|k| !k.starts_with("memory_belief")),
-                        "{mode:?}"
-                    );
-                    assert_eq!(lines[0]["transcript_version"], 6);
-                }
-            }
-
-            // AC-7: a degraded memory is never checked.
-            #[tokio::test]
-            async fn degraded_memory_is_never_checked() {
-                let fake = Arc::new(FakeMemory::new().degraded("down").beliefs([hit("kb-1")]));
-                let script = vec![turn(vec![bash("c1", "ls")]), finish_blocked("cf")];
-                let (res, _, lines, runs) = belief_run(script, &fake, 5).await;
-                assert_eq!(fake.belief_calls.load(Ordering::SeqCst), 0);
-                assert_eq!(runs.load(Ordering::SeqCst), 1);
-                assert!(events_named(&lines, "belief_check").is_empty());
-                assert_eq!(res.stats.memory_belief_eligible_turns, 0);
-                assert_eq!(run_end_stats(&lines)["memory_belief_checks"], 0);
-                assert_eq!(lines[0]["config"]["memory_mode"], "belief-check");
-            }
-
-            // AC-7: only-finish and no-call turns are never eligible; the
-            // request carries the turn's text, reasoning and non-finish calls.
-            #[tokio::test]
-            async fn eligibility_and_request_shape() {
-                let fake = Arc::new(FakeMemory::new().beliefs([below(), below()]));
-                let script = vec![
-                    turn(vec![
-                        ContentBlock::Reasoning {
-                            text: "first".into(),
-                            opaque: None,
-                        },
-                        ContentBlock::Reasoning {
-                            text: "second".into(),
-                            opaque: None,
-                        },
-                        ContentBlock::Text("Listing.".into()),
-                        bash("c1", "ls"),
-                        tool_call("c2", "echo", json!({"i": 1})),
-                    ]),
-                    turn(vec![tool_call(
-                        "cf0",
-                        FINISH_TOOL_NAME,
-                        json!({"disposition": "bogus"}),
-                    )]),
-                    finish_blocked("cf"),
-                ];
-                let (res, _, lines, runs) = belief_run(script, &fake, 5).await;
-                assert!(matches!(
-                    res.outcome,
-                    LoopOutcome::Finished(Disposition::Blocked { .. })
-                ));
-                assert_eq!(runs.load(Ordering::SeqCst), 1);
-                assert_eq!(fake.belief_calls.load(Ordering::SeqCst), 1);
-                let requests = fake.belief_requests.lock().unwrap().clone();
-                assert_eq!(requests.len(), 1);
-                assert_eq!(requests[0].iteration, 1);
-                assert_eq!(requests[0].text, "Listing.");
-                assert_eq!(requests[0].reasoning, "first\n\nsecond");
-                assert_eq!(
-                    requests[0].pending_calls,
-                    vec![
-                        ("bash".to_string(), cmd("ls")),
-                        ("echo".to_string(), json!({"i": 1}))
-                    ]
-                );
-                let checks = events_named(&lines, "belief_check");
-                assert_eq!(checks.len(), 1);
-                assert_eq!(keys(checks[0]), event_keys());
-                assert_eq!(checks[0]["suppressed_reason"], "below_threshold");
-                assert_eq!(checks[0]["entry_id"], "kb-9");
-                assert_eq!(checks[0]["score"], 0.5);
-                assert_eq!(checks[0]["suppressed_calls"], 0);
-                assert_eq!(checks[0]["suppressed_call_ids"], json!([]));
-                assert!(
-                    index_of(&lines, "tool_result", "c1")
-                        > lines
-                            .iter()
-                            .position(|l| l["event"] == "belief_check")
-                            .unwrap()
-                );
-                let s = &res.stats;
-                assert_eq!(s.memory_belief_eligible_turns, 1);
-                assert_eq!(s.memory_belief_checks, s.memory_belief_eligible_turns);
-                assert!(events_named(&lines, "belief_check_outcome").is_empty());
-            }
-
-            // AC-11, AC-9 (injected), AC-14 (true with no next calls), AC-15.
-            #[tokio::test]
-            #[allow(clippy::too_many_lines)]
-            async fn an_injection_suppresses_the_whole_batch_and_keeps_pairing() {
-                let fake = Arc::new(FakeMemory::new().beliefs([hit("kb-1")]));
-                let counters = Arc::clone(&fake.counters);
-                let log = Arc::clone(&fake.log);
-                let script = vec![
-                    turn(vec![
-                        ContentBlock::Text("Pushing now.".into()),
-                        bash("c1", "git push mirror feat/x"),
-                        done("cf1"),
-                    ]),
-                    turn(vec![done("cf2")]),
-                ];
-                let (res, backend, lines, runs) = belief_run(script, &fake, 5).await;
-                assert!(
-                    matches!(res.outcome, LoopOutcome::Finished(_)),
-                    "{:?}",
-                    res.outcome
-                );
-                assert_eq!(res.stats.iterations, 2);
-                assert_eq!(runs.load(Ordering::SeqCst), 0, "bash must not run");
-                assert_eq!(counters.before.load(Ordering::SeqCst), 0);
-                assert_eq!(counters.after.load(Ordering::SeqCst), 0);
-                assert!(
-                    !log.lock()
-                        .unwrap()
-                        .iter()
-                        .any(|l| l.starts_with("finish:cf1")),
-                    "a suppressed finish is never observed"
-                );
-                let expected = belief_check_content(FACT, "kb-1");
-                for id in ["c1", "cf1"] {
-                    let (content, is_error) = fed_back(&backend, id);
-                    assert!(content.starts_with(BELIEF_CHECK_MARKER));
-                    assert_eq!(content, expected);
-                    assert!(is_error);
-                }
-                let checks = events_named(&lines, "belief_check");
-                assert_eq!(checks.len(), 1);
-                let c = checks[0];
-                assert_eq!(keys(c), event_keys());
-                assert_eq!(c["iteration"], 1);
-                assert_eq!(c["entry_id"], "kb-1");
-                assert_eq!(c["score"], 0.95);
-                assert_eq!(c["threshold"], 0.85);
-                assert_eq!(c["matcher_version"], "1");
-                assert_eq!(c["injected"], true);
-                assert!(c["suppressed_reason"].is_null());
-                assert!(c["kb_reason"].is_null());
-                assert_eq!(c["suppressed_calls"], 2);
-                assert_eq!(c["suppressed_call_ids"], json!(["c1", "cf1"]));
-                assert_eq!(c["candidates"], 3);
-                assert_eq!(c["scored"], 3);
-                let check_at = lines
-                    .iter()
-                    .position(|l| l["event"] == "belief_check")
-                    .unwrap();
-                for id in c["suppressed_call_ids"].as_array().unwrap() {
-                    let id = id.as_str().unwrap();
-                    let results = tool_results_for(&lines, id);
-                    assert_eq!(results.len(), 1, "{id}");
-                    let r = results[0];
-                    let content = r["content"].as_str().unwrap();
-                    assert!(content.starts_with("[KB belief-check] This call was not executed. "));
-                    assert!(content.contains(" (kb: kb-1)"));
-                    assert_eq!(r["is_error"], true);
-                    assert!(r["offload_path"].is_null());
-                    assert_eq!(r["duration_ms"], 0);
-                    assert!(r.get("finish_accepted").is_none());
-                    assert!(index_of(&lines, "tool_result", id) > check_at);
-                }
-                // The outcome lands right after iteration 2's model_response.
-                assert_eq!(outcome_changed(&lines), json!(true));
-                let outcome_at = lines
-                    .iter()
-                    .position(|l| l["event"] == "belief_check_outcome")
-                    .unwrap();
-                assert_eq!(lines[outcome_at - 1]["event"], "model_response");
-                assert_eq!(lines[outcome_at - 1]["iteration"], 2);
-                assert_eq!(lines[outcome_at]["iteration"], 1);
-                assert_eq!(lines[outcome_at]["entry_id"], "kb-1");
-                assert!(index_of(&lines, "tool_result", "cf2") > outcome_at);
-                let s = &res.stats;
-                assert_eq!(
-                    (
-                        s.memory_belief_eligible_turns,
-                        s.memory_belief_checks,
-                        s.memory_belief_injections,
-                        s.memory_belief_suppressed_calls,
-                        s.memory_belief_timeouts,
-                        s.memory_belief_errors,
-                        s.memory_belief_actions_changed,
-                    ),
-                    (1, 1, 1, 2, 0, 0, 1)
-                );
-                assert_eq!(s.memory_kb_tool_calls, 0);
-                let end = run_end_stats(&lines);
-                for k in BELIEF_STAT_KEYS {
-                    assert!(end.get(k).is_some(), "{k}");
-                }
-                assert_eq!(end["memory_belief_injections"], 1);
-                assert_eq!(end["memory_belief_suppressed_calls"], 2);
-                assert_eq!(
-                    end["memory_belief_checks"],
-                    end["memory_belief_eligible_turns"]
-                );
-            }
-
-            // AC-9: the exact key set for each suppression reason.
-            #[tokio::test]
-            async fn every_reason_has_the_schema_of_record_keys() {
-                let fake = Arc::new(FakeMemory::new().beliefs([
-                    hit("kb-1"),
-                    hit("kb-1"),
-                    response(vec![("kb-2", 0.80)], "checked"),
-                    Some(BeliefCheckOutcome::Timeout),
-                    Some(BeliefCheckOutcome::Error("boom".into())),
-                    response(vec![], "warming"),
-                ]));
-                let script = (1..=6)
-                    .map(|i| turn(vec![bash(&format!("c{i}"), &format!("cmd {i}"))]))
-                    .chain([finish_blocked("cf")])
-                    .collect();
-                let (res, _, lines, runs) = belief_run(script, &fake, 10).await;
-                assert_eq!(runs.load(Ordering::SeqCst), 5);
-                let checks = events_named(&lines, "belief_check");
-                assert_eq!(checks.len(), 6);
-                for c in &checks {
-                    assert_eq!(keys(c), event_keys(), "{c}");
-                }
-                let reasons: Vec<Value> = checks
-                    .iter()
-                    .map(|c| c["suppressed_reason"].clone())
-                    .collect();
-                assert_eq!(
-                    reasons,
-                    vec![
-                        Value::Null,
-                        json!("window"),
-                        json!("below_threshold"),
-                        json!("timeout"),
-                        json!("error"),
-                        json!("kb_reason"),
-                    ]
-                );
-                assert_eq!(checks[1]["entry_id"], "kb-1");
-                assert_eq!(checks[1]["injected"], false);
-                assert_eq!(checks[1]["suppressed_calls"], 0);
-                assert_eq!(checks[1]["suppressed_call_ids"], json!([]));
-                assert_eq!(checks[2]["entry_id"], "kb-2");
-                assert_eq!(checks[2]["score"], 0.8);
-                for c in [checks[3], checks[4]] {
-                    for k in [
-                        "entry_id",
-                        "score",
-                        "threshold",
-                        "matcher_version",
-                        "candidates",
-                        "scored",
-                        "kb_reason",
-                    ] {
-                        assert!(c[k].is_null(), "{k} in {c}");
-                    }
-                }
-                assert_eq!(checks[5]["kb_reason"], "warming");
-                assert!(checks[5]["entry_id"].is_null());
-                assert!(checks[5]["score"].is_null());
-                assert_eq!(checks[5]["threshold"], 0.85);
-                assert_eq!(checks[5]["candidates"], 3);
-                for (i, c) in checks.iter().enumerate() {
-                    assert_eq!(c["iteration"], i + 1);
-                    if i > 0 {
-                        assert!(c["kb_reason"].is_null() || i == 5);
-                    }
-                }
-                let s = &res.stats;
-                assert_eq!(
-                    (
-                        s.memory_belief_checks,
-                        s.memory_belief_eligible_turns,
-                        s.memory_belief_injections,
-                        s.memory_belief_timeouts,
-                        s.memory_belief_errors,
-                    ),
-                    (6, 6, 1, 1, 1)
-                );
-                // The injected c1 is followed by a different call: changed.
-                assert_eq!(outcome_changed(&lines), json!(true));
-                assert_eq!(s.memory_belief_actions_changed, 1);
-            }
-
-            // AC-8: an unsupported memory (None) emits nothing and runs as
-            // annotate.
-            #[tokio::test]
-            async fn an_unsupported_memory_runs_as_annotate() {
-                let fake = Arc::new(FakeMemory::new());
-                let script = vec![
-                    turn(vec![bash("c1", "ls")]),
-                    turn(vec![bash("c2", "ls -a")]),
-                    finish_blocked("cf"),
-                ];
-                let (res, _, lines, runs) = belief_run(script, &fake, 5).await;
-                assert_eq!(fake.belief_calls.load(Ordering::SeqCst), 2);
-                assert_eq!(runs.load(Ordering::SeqCst), 2);
-                assert!(events_named(&lines, "belief_check").is_empty());
-                let s = &res.stats;
-                assert_eq!(s.memory_belief_eligible_turns, 2);
-                assert_eq!(s.memory_belief_checks, 0);
-                assert_eq!(s.memory_belief_timeouts, 0);
-                assert_eq!(run_end_stats(&lines)["memory_belief_checks"], 0);
-            }
-
-            // AC-8: a check still pending at BELIEF_CHECK_TIMEOUT fails open.
-            #[tokio::test]
-            async fn a_hung_check_times_out_and_fails_open() {
-                let mut fake = FakeMemory::new();
-                fake.belief_hang = true;
-                let fake = Arc::new(fake);
-                let script = vec![turn(vec![bash("c1", "ls")]), finish_blocked("cf")];
-                let (res, _, lines, runs) = belief_run(script, &fake, 5).await;
-                assert_eq!(runs.load(Ordering::SeqCst), 1);
-                let checks = events_named(&lines, "belief_check");
-                assert_eq!(checks.len(), 1);
-                assert_eq!(checks[0]["suppressed_reason"], "timeout");
-                assert!(checks[0]["threshold"].is_null());
-                assert_eq!(res.stats.memory_belief_timeouts, 1);
-                assert!(res.stats.memory_belief_wait_ms >= 2000);
-            }
-
-            // AC-10, AC-13: the window, its expiry, compaction re-arming, and
-            // pairing across a tier-2 compaction.
-            #[tokio::test]
-            async fn window_rails_and_pairing_survive_compaction() {
-                let dir = TempDir::new().expect("tempdir");
-                let path = dir.path().join("t.jsonl");
-                let mut beliefs = vec![hit("kb-1"), hit("kb-1")];
-                beliefs.extend((3..=10).map(|_| below()));
-                beliefs.extend([hit("kb-1"), hit("kb-1")]);
-                let fake = Arc::new(FakeMemory::new().beliefs(beliefs));
-                let script: Vec<AssistantTurn> = (0..12)
-                    .map(|i| {
-                        echo_turn_usage(&format!("c{i}"), json!({ "i": i }), hot_usage(1_000, 1, 0))
-                    })
-                    .chain([finish_blocked("cf")])
-                    .collect();
-                let backend = MockBackend::from_turns(script).with_context_limit_override(100_000);
-                let tools = registry_with_finish_and_echo();
-                let config = RunConfig::new("do the task", 20)
-                    .with_compact_threshold_pct(1)
-                    .with_memory(
-                        Arc::clone(&fake) as Arc<dyn Memory>,
-                        MemoryMode::BeliefCheck,
-                    )
-                    .with_transcript(path.clone(), "t");
-                let res = run(&backend, &tools, &ToolCtx::stub(), &config).await;
-                assert!(matches!(
-                    res.outcome,
-                    LoopOutcome::Finished(Disposition::Blocked { .. })
-                ));
-                let lines = read_transcript_lines(&path);
-                let checks = events_named(&lines, "belief_check");
-                assert_eq!(checks.len(), 12);
-                let at = |i: usize| {
-                    (
-                        checks[i]["injected"].clone(),
-                        checks[i]["suppressed_reason"].clone(),
-                    )
-                };
-                // Iteration 1 injects, 2 is inside the window.
-                assert_eq!(at(0), (json!(true), Value::Null));
-                assert_eq!(at(1), (json!(false), json!("window")));
-                // Iteration 11 = 1 + WINDOW: injectable again.
-                assert_eq!(at(10), (json!(true), Value::Null));
-                // Iteration 12 is inside 11's window, but a compaction ran.
-                assert!(res.stats.compactions >= 1);
-                assert_eq!(at(11), (json!(true), Value::Null));
-                let compaction_at = lines
-                    .iter()
-                    .position(|l| l["event"] == "compaction")
-                    .expect("a compaction");
-                let check_12_at = lines
-                    .iter()
-                    .position(|l| l["event"] == "belief_check" && l["iteration"] == 12)
-                    .unwrap();
-                assert!(compaction_at < check_12_at);
-                assert!(res.stats.highest_compaction_tier >= 2);
-                assert_eq!(res.stats.compaction_orphan_tool_results, 0);
-                assert_eq!(run_end_stats(&lines)["compaction_orphan_tool_results"], 0);
-                assert_eq!(res.stats.memory_belief_injections, 3);
-                for c in checks.iter().filter(|c| c["injected"] == true) {
-                    for id in c["suppressed_call_ids"].as_array().unwrap() {
-                        let results = tool_results_for(&lines, id.as_str().unwrap());
-                        assert_eq!(results.len(), 1);
-                        assert!(
-                            results[0]["content"]
-                                .as_str()
-                                .unwrap()
-                                .starts_with(BELIEF_CHECK_MARKER)
-                        );
-                    }
-                }
-                // Every request after the compaction pairs every call id.
-                let seen = backend.messages_seen();
-                for history in &seen[11..] {
-                    let mut call_ids = Vec::new();
-                    let mut result_ids = BTreeSet::new();
-                    for m in history {
-                        match m {
-                            Message::Assistant { content } => {
-                                for b in content {
-                                    if let ContentBlock::ToolCall(c) = b {
-                                        call_ids.push(c.id.clone());
-                                    }
-                                }
-                            }
-                            Message::User { content } => {
-                                for b in content {
-                                    if let UserBlock::ToolResult { call_id, .. } = b {
-                                        result_ids.insert(call_id.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    assert!(call_ids.contains(&"c0".to_string()));
-                    for id in &call_ids {
-                        assert!(result_ids.contains(id), "unpaired {id}");
-                    }
-                }
-            }
-
-            // AC-12: an injected turn neither nudges nor trips FinishDiscipline.
-            #[tokio::test]
-            async fn an_injected_turn_skips_the_nudge_and_tree_counter() {
-                let dir = TempDir::new().expect("tempdir");
-                let (mut tools, bash_runs) = registry_with_bash();
-                tools.register(
-                    "run_checks",
-                    Arc::new(TestTool::new("run_checks", "run the gate", "green")),
-                );
-                let fake = Arc::new(FakeMemory::new().beliefs([below(), hit("kb-1")]));
-                let script = vec![
-                    turn(vec![
-                        bash("c1", "touch x"),
-                        tool_call("c2", "run_checks", json!({})),
-                    ]),
-                    turn(vec![tool_call("c3", "echo", json!({"i": 3})), done("cf1")]),
-                    finish_blocked("cf"),
-                ];
-                let config = RunConfig::new("do the task", 5)
-                    .with_static_tree_k(1)
-                    .with_max_nudges(1)
-                    .with_memory(
-                        Arc::clone(&fake) as Arc<dyn Memory>,
-                        MemoryMode::BeliefCheck,
-                    )
-                    .with_transcript(dir.path().join("t.jsonl"), "t");
-                let (res, _, lines) = go(script, &tools, &config).await;
-                assert_eq!(bash_runs.load(Ordering::SeqCst), 1);
-                assert!(
-                    matches!(
-                        res.outcome,
-                        LoopOutcome::Finished(Disposition::Blocked { .. })
-                    ),
-                    "{:?}",
-                    res.outcome
-                );
-                assert!(
-                    !lines
-                        .iter()
-                        .any(|l| l["event"] == "harness_message" && l["kind"] == "nudge")
-                );
-                assert_eq!(res.stats.nudges_fired, 0);
-                assert_eq!(res.stats.mutating_iters, 1);
-                assert!(res.stats.gates_green_at_exit);
-                assert_eq!(res.stats.memory_belief_injections, 1);
-                let end = lines
-                    .iter()
-                    .filter(|l| l["event"] == "iteration_end")
-                    .map(|l| l["iters_since_tree_change"].clone())
-                    .collect::<Vec<_>>();
-                assert_eq!(end, vec![json!(0), json!(0)]);
-            }
-
-            // AC-14: next_action_changed true / false / false / null.
-            #[tokio::test]
-            async fn next_action_changed_cases() {
-                // true: a different call.
-                let fake = Arc::new(FakeMemory::new().beliefs([hit("kb-1")]));
-                let script = vec![
-                    turn(vec![bash("c1", "a")]),
-                    turn(vec![bash("c2", "b")]),
-                    finish_blocked("cf"),
-                ];
-                let (res, _, lines, _) = belief_run(script, &fake, 5).await;
-                assert_eq!(outcome_changed(&lines), json!(true));
-                assert_eq!(res.stats.memory_belief_actions_changed, 1);
-
-                // false: the same calls in a different order.
-                let fake = Arc::new(FakeMemory::new().beliefs([hit("kb-1"), below()]));
-                let script = vec![
-                    turn(vec![bash("c1", "a"), bash("c2", "b")]),
-                    turn(vec![bash("c3", "b"), bash("c4", "a")]),
-                    finish_blocked("cf"),
-                ];
-                let (res, _, lines, _) = belief_run(script, &fake, 5).await;
-                assert_eq!(outcome_changed(&lines), json!(false));
-                assert_eq!(res.stats.memory_belief_actions_changed, 0);
-
-                // false: a duplicate of the suppressed call.
-                let fake = Arc::new(FakeMemory::new().beliefs([hit("kb-1"), below()]));
-                let script = vec![
-                    turn(vec![bash("c1", "a")]),
-                    turn(vec![bash("c2", "a"), bash("c3", "a")]),
-                    finish_blocked("cf"),
-                ];
-                let (_, _, lines, runs) = belief_run(script, &fake, 5).await;
-                assert_eq!(outcome_changed(&lines), json!(false));
-                assert_eq!(runs.load(Ordering::SeqCst), 2);
-
-                // null: the run ends before another turn.
-                let fake = Arc::new(FakeMemory::new().beliefs([hit("kb-1")]));
-                let script = vec![turn(vec![bash("c1", "a")]), finish_blocked("cf")];
-                let (res, _, lines, _) = belief_run(script, &fake, 1).await;
-                assert!(matches!(res.outcome, LoopOutcome::MaxIterations));
-                assert_eq!(outcome_changed(&lines), Value::Null);
-                let n = lines.len();
-                assert_eq!(lines[n - 1]["event"], "run_end");
-                assert_eq!(lines[n - 2]["event"], "belief_check_outcome");
-                assert_eq!(lines[n - 2]["iteration"], 1);
-                assert_eq!(lines[n - 2]["entry_id"], "kb-1");
-                assert_eq!(res.stats.memory_belief_actions_changed, 0);
-            }
-        }
-
-        fn registry_with_bash() -> (ToolRegistry, Arc<AtomicU32>) {
-            let mut tools = registry_with_finish_and_echo();
-            let bash = TestTool::new("bash", "run a command", "ran");
-            let runs = Arc::clone(&bash.runs);
-            tools.register("bash", Arc::new(bash));
-            (tools, runs)
-        }
-
-        fn bash_deny_memory() -> FakeMemory {
-            FakeMemory::new().advice(|c| {
-                if c.name == "bash" {
-                    deny("use cargo nextest", "kb-1")
-                } else {
-                    Advice::None
-                }
-            })
-        }
-
-        fn cmd(c: &str) -> Value {
-            json!({ "command": c })
-        }
-
-        #[test]
-        fn run_config_defaults_memory_off() {
-            let config = RunConfig::new("t", 1);
-            assert_eq!(config.memory_mode, MemoryMode::Off);
-            let debug = format!("{:?}", RunConfig::new("t", 1));
-            assert!(debug.contains("dyn Memory"), "{debug}");
-            assert!(debug.contains("memory_mode: Off"), "{debug}");
-            let with = RunConfig::new("t", 1)
-                .with_memory(Arc::new(FakeMemory::new()), MemoryMode::DenyOnce);
-            assert_eq!(with.memory_mode, MemoryMode::DenyOnce);
-        }
-
-        #[tokio::test]
-        async fn memory_off_is_byte_identical_to_no_memory() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new()
-                .slice(SLICE)
-                .degraded("x")
-                .tool("kb_search", "search the KB", "hits")
-                .advice(|_| deny("f", "kb-1"));
-            let counters = Arc::clone(&fake.counters);
-
-            let config_a =
-                RunConfig::new(spec_task(), 5).with_transcript(dir.path().join("a.jsonl"), "t");
-            let config_b = RunConfig::new(spec_task(), 5)
-                .with_memory(Arc::new(fake), MemoryMode::Off)
-                .with_transcript(dir.path().join("b.jsonl"), "t");
-            let (_, a, lines_a) = go(echo_script(), &tools, &config_a).await;
-            let (res_b, b, lines_b) = go(echo_script(), &tools, &config_b).await;
-
-            assert_eq!(a.systems_seen(), b.systems_seen());
-            assert_eq!(a.messages_seen(), b.messages_seen());
-            assert_eq!(a.tools_seen(), b.tools_seen());
-            for c in [
-                &counters.degraded,
-                &counters.label,
-                &counters.tools,
-                &counters.slice,
-                &counters.before,
-                &counters.after,
-                &counters.flush,
-                &counters.observe,
-            ] {
-                assert_eq!(c.load(Ordering::SeqCst), 0);
-            }
-            let s = &res_b.stats;
-            assert_eq!(
-                (
-                    s.memory_annotations,
-                    s.memory_denies,
-                    s.memory_kb_tool_calls,
-                    s.memory_deny_overrides
-                ),
-                (0, 0, 0, 0)
-            );
-            assert_eq!(s.memory_degraded, None);
-            let ev = |ls: &[Value]| ls.iter().map(|l| l["event"].clone()).collect::<Vec<_>>();
-            assert_eq!(ev(&lines_a), ev(&lines_b));
-            for key in ["system", "tools", "messages", "config"] {
-                assert_eq!(lines_a[0][key], lines_b[0][key], "run_start.{key}");
-            }
-            assert_eq!(lines_a[0]["config"]["memory_mode"], "off");
-            assert_eq!(lines_b[0]["config"]["memory_mode"], "off");
-        }
-
-        #[tokio::test]
-        async fn memory_degraded_falls_back_to_off() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new()
-                .degraded("kb unreachable")
-                .slice(SLICE)
-                .tool("kb_search", "search the KB", "hits")
-                .advice(|_| deny("f", "kb-1"));
-            let counters = Arc::clone(&fake.counters);
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(echo_script(), &tools, &config).await;
-            let (_, plain, _) = go(echo_script(), &tools, &RunConfig::new("do the task", 5)).await;
-
-            assert_eq!(counters.degraded.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.label.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.tools.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.slice.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.before.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.after.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.observe.load(Ordering::SeqCst), 0);
-            assert_eq!(backend.systems_seen(), plain.systems_seen());
-            assert_eq!(backend.tools_seen(), plain.tools_seen());
-            assert_eq!(backend.messages_seen(), plain.messages_seen());
-
-            assert_eq!(lines[1]["event"], "memory_slice");
-            assert_eq!(lines[1]["items"], 0);
-            assert_eq!(lines[1]["chars"], 0);
-            assert_eq!(lines[1]["degraded"], "kb unreachable");
-            assert_eq!(lines[1]["source"], "fake");
-            assert_eq!(lines[1]["memory_tools"], json!([]));
-            assert_eq!(lines[1]["memory_tools_dropped"], json!([]));
-            assert!(events_named(&lines, "memory_advice").is_empty());
-            assert_eq!(res.stats.memory_degraded, Some("kb unreachable".into()));
-            let end = run_end_stats(&lines);
-            assert_eq!(end["memory_degraded"], "kb unreachable");
-            for k in [
-                "memory_annotations",
-                "memory_denies",
-                "memory_kb_tool_calls",
-                "memory_deny_overrides",
-            ] {
-                assert_eq!(end[k], 0, "{k}");
-            }
-            let s = &res.stats;
-            assert_eq!(
-                (
-                    s.memory_annotations,
-                    s.memory_denies,
-                    s.memory_kb_tool_calls,
-                    s.memory_deny_overrides
-                ),
-                (0, 0, 0, 0)
-            );
-            assert_eq!(lines[0]["config"]["memory_mode"], "annotate");
-        }
-
-        #[tokio::test]
-        async fn session_slice_is_appended_to_the_system_prompt() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let (_, plain, _) = go(echo_script(), &tools, &RunConfig::new("do the task", 5)).await;
-            let base = plain.systems_seen()[0].clone().unwrap();
-
-            let fake = FakeMemory::new().slice(SLICE);
-            let counters = Arc::clone(&fake.counters);
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (_, backend, lines) = go(echo_script(), &tools, &config).await;
-            let expected = append_session_slice(&base, SLICE);
-            let systems = backend.systems_seen();
-            assert_eq!(systems[0].as_deref(), Some(expected.as_str()));
-            assert!(
-                systems
-                    .iter()
-                    .all(|s| s.as_deref() == Some(expected.as_str()))
-            );
-            assert_eq!(lines[0]["system"], expected);
-            assert_eq!(lines[1]["event"], "memory_slice");
-            assert_eq!(lines[1]["items"], 2);
-            assert_eq!(lines[1]["chars"], 137);
-            assert!(lines[1]["degraded"].is_null());
-            assert_eq!(lines[1]["source"], "fake");
-            // Each run-start method once; before_tool once (the echo call).
-            assert_eq!(counters.degraded.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.label.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.tools.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.slice.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.before.load(Ordering::SeqCst), 1);
-            // Advice::None emits no memory_advice and leaves content alone.
-            assert!(events_named(&lines, "memory_advice").is_empty());
-            assert_eq!(fed_back(&backend, "c1").0, r#"{"i":1}"#);
-        }
-
-        #[tokio::test]
-        async fn absent_or_blank_slice_leaves_the_system_prompt_alone() {
-            let tools = registry_with_finish_and_echo();
-            let (_, plain, _) = go(echo_script(), &tools, &RunConfig::new("do the task", 5)).await;
-            let base = plain.systems_seen()[0].clone();
-            for slice in [None, Some("  \n ")] {
-                let dir = TempDir::new().expect("tempdir");
-                let mut fake = FakeMemory::new();
-                fake.slice = slice.map(str::to_string);
-                let config = RunConfig::new("do the task", 5)
-                    .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                    .with_transcript(dir.path().join("t.jsonl"), "t");
-                let (_, backend, lines) = go(echo_script(), &tools, &config).await;
-                assert_eq!(backend.systems_seen()[0], base);
-                assert_eq!(lines[1]["event"], "memory_slice");
-                assert_eq!(lines[1]["items"], 0);
-                assert_eq!(lines[1]["chars"], 0);
-            }
-        }
-
-        #[tokio::test]
-        async fn session_slice_is_appended_in_answer_mode() {
-            let tools = registry_with_finish_and_echo();
-            let script = || vec![finish_blocked("cf")];
-            let answer = RunConfig::new("q", 5).with_answer_schema(verdict_schema());
-            let (_, plain, _) = go(script(), &tools, &answer).await;
-            let answer_base = plain.systems_seen()[0].clone().unwrap();
-            let config = answer.clone().with_memory(
-                Arc::new(FakeMemory::new().slice(SLICE)),
-                MemoryMode::Annotate,
-            );
-            let (_, backend, _) = go(script(), &tools, &config).await;
-            assert_eq!(
-                backend.systems_seen()[0].as_deref(),
-                Some(append_session_slice(&answer_base, SLICE).as_str())
-            );
-        }
-
-        #[tokio::test]
-        async fn session_slice_survives_compaction() {
-            let mut script = eleven_hot_echo_turns();
-            script.push(finish_call(
-                "cf",
-                json!({ "disposition": "done", "summary": "ok" }),
-            ));
-            let backend = MockBackend::from_turns(script).with_context_limit_override(100_000);
-            let tools = registry_with_finish_and_echo();
-            let ctx = ToolCtx::stub();
-            let config = RunConfig::new("do the task", 20).with_memory(
-                Arc::new(FakeMemory::new().slice(SLICE)),
-                MemoryMode::Annotate,
-            );
-            let RunResult { stats, .. } = run(&backend, &tools, &ctx, &config).await;
-            assert_eq!(stats.compactions, 1);
-            let systems = backend.systems_seen();
-            assert_eq!(systems.len(), 12);
-            assert!(systems.iter().all(|s| s.is_some() && *s == systems[0]));
-            for s in &systems {
-                let s = s.as_deref().unwrap();
-                assert!(s.contains(MEMORY_SLICE_HEADING));
-                assert!(s.contains("use nextest [observed; kb-1]"));
-            }
-        }
-
-        #[tokio::test]
-        async fn finish_calls_never_reach_before_tool() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().advice(|_| deny("f", "kb-1"));
-            let counters = Arc::clone(&fake.counters);
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::DenyOnce)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let blocked = json!({"disposition": "blocked", "decision_needed": "q"});
-            let script = vec![turn_with(
-                vec![
-                    tool_call("cf1", FINISH_TOOL_NAME, blocked.clone()),
-                    tool_call("cf2", FINISH_TOOL_NAME, blocked),
-                ],
-                StopReason::ToolUse,
-            )];
-            let (res, _, lines) = go(script, &tools, &config).await;
-            assert!(
-                matches!(
-                    res.outcome,
-                    LoopOutcome::Finished(Disposition::Blocked { .. })
-                ),
-                "{:?}",
-                res.outcome
-            );
-            assert_eq!(counters.before.load(Ordering::SeqCst), 0);
-            assert!(events_named(&lines, "memory_advice").is_empty());
-        }
-
-        #[tokio::test]
-        async fn annotate_appends_the_block_to_the_tool_result() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().advice(|c| {
-                if c.name == "echo" {
-                    annotate("use cargo nextest", "kb-1")
-                } else {
-                    Advice::None
-                }
-            });
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(echo_script(), &tools, &config).await;
-            let expected = "{\"i\":1}\n\n[KB memory] use cargo nextest (kb: kb-1)";
-            let seen = backend.messages_seen();
-            let Some(Message::User { content }) = seen[1].last() else {
-                panic!("expected a trailing user message");
-            };
-            assert_eq!(
-                content.last(),
-                Some(&UserBlock::ToolResult {
-                    call_id: "c1".into(),
-                    content: expected.into(),
-                    is_error: false,
-                })
-            );
-            assert_eq!(res.stats.memory_annotations, 1);
-            assert_eq!(res.stats.memory_denies, 0);
-            let adv = advice_for(&lines, "c1");
-            assert_eq!(*adv, {
-                let mut v = json!({
-                    "iteration": 1, "call_id": "c1", "tool": "echo", "entry_id": "kb-1",
-                    "advised": "annotate", "mode_applied": "annotate", "reason": "as_advised",
-                });
-                v["event"] = adv["event"].clone();
-                v["ts"] = adv["ts"].clone();
-                v["elapsed_ms"] = adv["elapsed_ms"].clone();
-                v
-            });
-            let tr = index_of(&lines, "tool_result", "c1");
-            assert!(index_of(&lines, "memory_advice", "c1") < tr);
-            assert_eq!(lines[tr]["content"], expected);
-        }
-
-        #[tokio::test]
-        async fn deny_once_scenario() {
-            let dir = TempDir::new().expect("tempdir");
-            let (tools, runs) = registry_with_bash();
-            let fake = bash_deny_memory();
-            let counters = Arc::clone(&fake.counters);
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(Arc::new(fake), MemoryMode::DenyOnce)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let script = vec![
-                one_call("c1", "bash", cmd("cargo test")),
-                one_call("c2", "bash", cmd("cargo test")),
-                one_call("c3", "bash", cmd("cargo test --all")),
-                finish_blocked("cf"),
-            ];
-            let (res, backend, lines) = go(script, &tools, &config).await;
-            let denied = deny_content("use cargo nextest", "kb-1");
-            let annotated = "ran\n\n[KB memory] use cargo nextest (kb: kb-1)".to_string();
-
-            assert_eq!(fed_back(&backend, "c1"), (denied.clone(), true));
-            assert_advice(
-                advice_for(&lines, "c1"),
-                "deny_once",
-                "deny_once",
-                "as_advised",
-            );
-            assert_eq!(fed_back(&backend, "c2"), (annotated.clone(), false));
-            assert_advice(
-                advice_for(&lines, "c2"),
-                "deny_once",
-                "annotate",
-                "retry_of_denied",
-            );
-            assert_eq!(fed_back(&backend, "c3"), (annotated, false));
-            assert_advice(
-                advice_for(&lines, "c3"),
-                "deny_once",
-                "annotate",
-                "entry_already_denied",
-            );
-
-            let tr = &lines[index_of(&lines, "tool_result", "c1")];
-            assert_eq!(tr["content"], denied);
-            assert_eq!(tr["is_error"], true);
-            assert!(tr["offload_path"].is_null());
-            assert_eq!(tr["duration_ms"], 0);
-
-            assert_eq!(runs.load(Ordering::SeqCst), 2);
-            assert_eq!(counters.before.load(Ordering::SeqCst), 3);
-            let s = &res.stats;
-            assert_eq!(s.memory_denies, 1);
-            assert_eq!(s.memory_annotations, 2);
-            assert_eq!(s.memory_deny_overrides, 1);
-            assert_eq!(s.memory_kb_tool_calls, 0);
-            assert_eq!(s.bash_calls_ok, 2);
-            let end = run_end_stats(&lines);
-            assert_eq!(end["memory_denies"], 1);
-            assert_eq!(end["memory_annotations"], 2);
-            assert_eq!(end["memory_deny_overrides"], 1);
-            assert_eq!(end["memory_kb_tool_calls"], 0);
-            assert!(end["memory_degraded"].is_null());
-        }
-
-        #[tokio::test]
-        async fn deny_cap_downgrades_the_third_deny() {
-            let dir = TempDir::new().expect("tempdir");
-            let (tools, _) = registry_with_bash();
-            let fake = FakeMemory::new().advice(|c| match c.args["command"].as_str() {
-                Some("a") => deny("f", "kb-1"),
-                Some("b") => deny("f", "kb-2"),
-                Some("c") => deny("f", "kb-3"),
-                _ => Advice::None,
-            });
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(Arc::new(fake), MemoryMode::DenyOnce)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let script = vec![
-                one_call("c1", "bash", cmd("a")),
-                one_call("c2", "bash", cmd("b")),
-                one_call("c3", "bash", cmd("c")),
-                finish_blocked("cf"),
-            ];
-            let (res, _, lines) = go(script, &tools, &config).await;
-            assert_advice(
-                advice_for(&lines, "c1"),
-                "deny_once",
-                "deny_once",
-                "as_advised",
-            );
-            assert_advice(
-                advice_for(&lines, "c2"),
-                "deny_once",
-                "deny_once",
-                "as_advised",
-            );
-            assert_advice(
-                advice_for(&lines, "c3"),
-                "deny_once",
-                "annotate",
-                "deny_cap_reached",
-            );
-            assert_eq!(res.stats.memory_denies, 2);
-            assert_eq!(res.stats.memory_annotations, 1);
-        }
-
-        #[tokio::test]
-        async fn same_batch_duplicate_is_a_retry_of_the_denied_call() {
-            let dir = TempDir::new().expect("tempdir");
-            let (tools, runs) = registry_with_bash();
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(Arc::new(bash_deny_memory()), MemoryMode::DenyOnce)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let script = vec![
-                turn_with(
-                    vec![
-                        tool_call("c1", "bash", cmd("cargo test")),
-                        tool_call("c2", "bash", cmd("cargo test")),
-                    ],
-                    StopReason::ToolUse,
-                ),
-                finish_blocked("cf"),
-            ];
-            let (res, backend, lines) = go(script, &tools, &config).await;
-            assert_advice(
-                advice_for(&lines, "c1"),
-                "deny_once",
-                "deny_once",
-                "as_advised",
-            );
-            assert!(fed_back(&backend, "c1").1);
-            assert_advice(
-                advice_for(&lines, "c2"),
-                "deny_once",
-                "annotate",
-                "retry_of_denied",
-            );
-            assert_eq!(
-                fed_back(&backend, "c2"),
-                (
-                    "ran\n\n[KB memory] use cargo nextest (kb: kb-1)".into(),
-                    false
-                )
-            );
-            assert_eq!(runs.load(Ordering::SeqCst), 1);
-            assert_eq!(res.stats.memory_denies, 1);
-            assert_eq!(res.stats.memory_deny_overrides, 1);
-        }
-
-        #[tokio::test]
-        async fn a_denied_bash_is_not_an_observation() {
-            let (tools, runs) = registry_with_bash();
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(Arc::new(bash_deny_memory()), MemoryMode::DenyOnce);
-            let script = vec![
-                one_call("c1", "bash", cmd("cargo test")),
-                finish_blocked("cf"),
-            ];
-            let (res, _, _) = go(script, &tools, &config).await;
-            assert_eq!(runs.load(Ordering::SeqCst), 0);
-            assert_eq!(res.stats.bash_calls_ok, 0);
-            assert!(!res.stats.tree_dirty);
-            assert_eq!(res.stats.memory_denies, 1);
-        }
-
-        #[tokio::test]
-        async fn a_denied_run_checks_leaves_the_gate_oracle_alone() {
-            let mut tools = registry_with_finish_and_echo();
-            tools.register(
-                "run_checks",
-                Arc::new(TestTool::new("run_checks", "gate", "green")),
-            );
-            let fake = FakeMemory::new().advice(|c| {
-                if c.args.get("x").is_some() {
-                    deny("f", "kb-9")
-                } else {
-                    Advice::None
-                }
-            });
-            let config =
-                RunConfig::new("do the task", 10).with_memory(Arc::new(fake), MemoryMode::DenyOnce);
-            let script = vec![
-                turn_with(
-                    vec![
-                        tool_call("c1", "run_checks", json!({})),
-                        tool_call("c2", "run_checks", json!({"x": 1})),
-                    ],
-                    StopReason::ToolUse,
-                ),
-                finish_blocked("cf"),
-            ];
-            let (res, backend, _) = go(script, &tools, &config).await;
-            assert!(fed_back(&backend, "c2").1, "c2 is denied");
-            assert_eq!(res.stats.memory_denies, 1);
-            assert!(res.stats.gates_green_at_exit);
-        }
-
-        #[tokio::test]
-        async fn annotate_mode_is_a_ceiling_on_deny() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().advice(|c| {
-                if c.name == "echo" {
-                    deny("use cargo nextest", "kb-1")
-                } else {
-                    Advice::None
-                }
-            });
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(echo_script(), &tools, &config).await;
-            assert_advice(
-                advice_for(&lines, "c1"),
-                "deny_once",
-                "annotate",
-                "mode_ceiling",
-            );
-            assert_eq!(
-                fed_back(&backend, "c1"),
-                (
-                    format!(
-                        "{{\"i\":1}}\n\n{}",
-                        annotation_block("use cargo nextest", "kb-1")
-                    ),
-                    false
-                )
-            );
-            assert_eq!(res.stats.memory_denies, 0);
-            assert_eq!(res.stats.memory_annotations, 1);
-        }
-
-        #[tokio::test]
-        async fn blank_advice_is_suppressed() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().advice(|c| {
-                if c.name == "echo" {
-                    annotate("  ", "kb-1")
-                } else {
-                    Advice::None
-                }
-            });
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(echo_script(), &tools, &config).await;
-            assert_advice(
-                advice_for(&lines, "c1"),
-                "annotate",
-                "suppressed",
-                "blank_advice",
-            );
-            assert_eq!(fed_back(&backend, "c1"), (r#"{"i":1}"#.into(), false));
-            assert_eq!(res.stats.memory_annotations, 0);
-            assert_eq!(res.stats.memory_denies, 0);
-        }
-
-        fn kb_search_schema() -> Value {
-            json!({"name": "kb_search", "description": "search the KB", "input_schema": {"type": "object"}})
-        }
-
-        fn kb_script() -> Vec<AssistantTurn> {
-            vec![
-                one_call("k1", "kb_search", json!({"q": "x"})),
-                finish_blocked("cf"),
-            ]
-        }
-
-        #[tokio::test]
-        async fn memory_tools_are_registered_and_counted() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().tool("kb_search", "search the KB", "hits");
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(kb_script(), &tools, &config).await;
-            assert!(backend.tools_seen()[0].contains(&kb_search_schema()));
-            assert!(
-                backend.systems_seen()[0]
-                    .as_deref()
-                    .unwrap()
-                    .contains("- kb_search — search the KB")
-            );
-            assert_eq!(lines[1]["memory_tools"], json!(["kb_search"]));
-            assert_eq!(fed_back(&backend, "k1"), ("hits".into(), false));
-            assert_eq!(res.stats.memory_kb_tool_calls, 1);
-            assert_eq!(run_end_stats(&lines)["memory_kb_tool_calls"], 1);
-        }
-
-        #[tokio::test]
-        async fn memory_tools_are_absent_when_off() {
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().tool("kb_search", "search the KB", "hits");
-            let config =
-                RunConfig::new("do the task", 5).with_memory(Arc::new(fake), MemoryMode::Off);
-            let (res, backend, _) = go(kb_script(), &tools, &config).await;
-            assert!(!backend.tools_seen()[0].contains(&kb_search_schema()));
-            let (content, is_error) = fed_back(&backend, "k1");
-            assert!(content.starts_with("unknown tool `"), "{content}");
-            assert!(is_error);
-            assert_eq!(res.stats.memory_kb_tool_calls, 0);
-        }
-
-        #[tokio::test]
-        async fn a_denied_memory_tool_call_still_counts() {
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new()
-                .tool("kb_search", "search the KB", "hits")
-                .advice(|c| {
-                    if c.name == "kb_search" {
-                        deny("f", "kb-1")
-                    } else {
-                        Advice::None
-                    }
-                });
-            let kb_runs = fake.tool_runs(0);
-            let config =
-                RunConfig::new("do the task", 5).with_memory(Arc::new(fake), MemoryMode::DenyOnce);
-            let (res, backend, _) = go(kb_script(), &tools, &config).await;
-            assert!(fed_back(&backend, "k1").1);
-            assert_eq!(kb_runs.load(Ordering::SeqCst), 0);
-            assert_eq!(res.stats.memory_kb_tool_calls, 1);
-            assert_eq!(res.stats.memory_denies, 1);
-        }
-
-        #[tokio::test]
-        async fn a_colliding_memory_tool_is_dropped() {
-            let dir = TempDir::new().expect("tempdir");
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().tool("echo", "fake echo", "fake");
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(fake), MemoryMode::Annotate)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let (res, backend, lines) = go(echo_script(), &tools, &config).await;
-            let schemas = backend.tools_seen()[0].clone();
-            assert!(schemas.contains(&EchoTool.schema()));
-            assert_eq!(
-                EchoTool.schema()["description"],
-                "Returns its JSON input unchanged as the result summary."
-            );
-            assert!(!Value::Array(schemas).to_string().contains("fake echo"));
-            assert_eq!(lines[1]["memory_tools"], json!([]));
-            assert_eq!(lines[1]["memory_tools_dropped"], json!(["echo"]));
-            assert_eq!(fed_back(&backend, "c1"), (r#"{"i":1}"#.into(), false));
-            assert_eq!(res.stats.memory_kb_tool_calls, 0);
-        }
-
-        #[tokio::test]
-        async fn a_denied_call_is_persisted_as_started_then_errored() {
-            let (tools, _) = registry_with_bash();
-            let store = Arc::new(SqliteRunStore::open_in_memory().expect("open"));
-            let pers = make_persistence(store.clone());
-            let config = RunConfig::new("do the task", 5)
-                .with_memory(Arc::new(bash_deny_memory()), MemoryMode::DenyOnce);
-            let backend = MockBackend::from_turns(vec![
-                one_call("c1", "bash", cmd("cargo test")),
-                finish_blocked("cf"),
-            ]);
-            let ctx = ToolCtx::stub();
-            run_persisted(&backend, &tools, &ctx, &config, &pers)
-                .await
-                .expect("no store error");
-            let events = store.list_events(FIXTURE_RID).await.expect("list events");
-            let at = events
-                .iter()
-                .position(|e| {
-                    matches!(e, Event::ToolCallStarted { name, call_id, .. } if name == "bash" && call_id == "c1")
-                })
-                .expect("ToolCallStarted for c1");
-            match &events[at + 1] {
-                Event::ToolCallResult {
-                    name,
-                    is_error,
-                    summary,
-                    offload_path,
-                    ..
-                } => {
-                    assert_eq!(name, "bash");
-                    assert!(*is_error);
-                    assert_eq!(summary, &deny_content("use cargo nextest", "kb-1"));
-                    assert!(offload_path.is_none());
-                }
-                other => panic!("expected ToolCallResult; got {other:?}"),
-            }
-        }
-
-        #[tokio::test]
-        async fn run_start_config_records_the_memory_mode() {
-            for (config, expected) in [
-                (RunConfig::new("do the task", 5), "off"),
-                (
-                    RunConfig::new("do the task", 5)
-                        .with_memory(Arc::new(FakeMemory::new()), MemoryMode::DenyOnce),
-                    "deny-once",
-                ),
-            ] {
-                let dir = TempDir::new().expect("tempdir");
-                let config = config.with_transcript(dir.path().join("t.jsonl"), "t");
-                let (_, _, lines) =
-                    go(echo_script(), &registry_with_finish_and_echo(), &config).await;
-                assert_eq!(lines[0]["config"]["memory_mode"], expected);
-                assert_eq!(lines[0]["transcript_version"], 6);
-            }
-        }
-
-        #[tokio::test]
-        async fn after_tool_observes_invoked_calls_and_flush_feeds_stats() {
-            let dir = TempDir::new().expect("tempdir");
-            let (tools, _) = registry_with_bash();
-            let fake = bash_deny_memory().flush_result(Some(MemoryFlush {
-                sent: 2,
-                failed: 1,
-                capped: 3,
-                digests_sent: 4,
-                digests_failed: 5,
-            }));
-            let counters = Arc::clone(&fake.counters);
-            let observed = Arc::clone(&fake.observed);
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(Arc::new(fake), MemoryMode::DenyOnce)
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let script = vec![
-                one_call("c1", "bash", cmd("cargo test")),
-                one_call("c2", "bash", cmd("cargo test")),
-                one_call("c3", "echo", json!({"i": 3})),
-                finish_blocked("cf"),
-            ];
-            let (res, _, lines) = go(script, &tools, &config).await;
-            assert!(matches!(
-                res.outcome,
-                LoopOutcome::Finished(Disposition::Blocked { .. })
-            ));
-            // c1 was denied (not an observation); finish is never observed;
-            // the content is the tool's own, before the annotation.
-            let observed = observed.lock().unwrap().clone();
-            let shape: Vec<_> = observed
-                .iter()
-                .map(|(n, id, it, err, content, d)| {
-                    (
-                        n.as_str(),
-                        id.as_str(),
-                        *it,
-                        *err,
-                        content.as_str(),
-                        d.is_some(),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                shape,
-                [
-                    ("bash", "c2", 2, false, "ran", true),
-                    ("echo", "c3", 3, false, "{\"i\":3}", true),
-                ]
-            );
-            assert_eq!(counters.flush.load(Ordering::SeqCst), 1);
-            let s = &res.stats;
-            assert_eq!(
-                (
-                    s.memory_events_sent,
-                    s.memory_events_failed,
-                    s.memory_events_capped
-                ),
-                (2, 1, 3)
-            );
-            assert_eq!((s.memory_digests_sent, s.memory_digests_failed), (4, 5));
-            let end = run_end_stats(&lines);
-            assert_eq!(end["memory_events_sent"], 2);
-            assert_eq!(end["memory_events_failed"], 1);
-            assert_eq!(end["memory_events_capped"], 3);
-            assert_eq!(end["memory_digests_sent"], 4);
-            assert_eq!(end["memory_digests_failed"], 5);
-        }
-
-        #[tokio::test]
-        async fn a_hanging_flush_is_cut_off_at_the_bound() {
-            assert_eq!(MEMORY_FLUSH_TIMEOUT, Duration::from_secs(3));
-            let tools = registry_with_finish_and_echo();
-            let fake = FakeMemory::new().flush_result(None);
-            let counters = Arc::clone(&fake.counters);
-            let config =
-                RunConfig::new("do the task", 5).with_memory(Arc::new(fake), MemoryMode::Annotate);
-            let started = Instant::now();
-            let (res, _, _) = go(echo_script(), &tools, &config).await;
-            let elapsed = started.elapsed();
-            assert!(elapsed >= MEMORY_FLUSH_TIMEOUT, "{elapsed:?}");
-            assert!(
-                elapsed < MEMORY_FLUSH_TIMEOUT + Duration::from_secs(2),
-                "{elapsed:?}"
-            );
-            assert!(matches!(
-                res.outcome,
-                LoopOutcome::Finished(Disposition::Blocked { .. })
-            ));
-            assert_eq!(counters.flush.load(Ordering::SeqCst), 1);
-            assert_eq!(counters.after.load(Ordering::SeqCst), 1);
-            assert_eq!(res.stats.memory_events_sent, 0);
-            assert_eq!(res.stats.memory_events_failed, 0);
-        }
-
-        #[tokio::test]
-        async fn memory_transcript_reconstructs() {
-            let dir = TempDir::new().expect("tempdir");
-            let (tools, _) = registry_with_bash();
-            let config = RunConfig::new("do the task", 10)
-                .with_memory(
-                    Arc::new(bash_deny_memory().slice(SLICE)),
-                    MemoryMode::DenyOnce,
-                )
-                .with_transcript(dir.path().join("t.jsonl"), "t");
-            let script = vec![
-                one_call("c1", "bash", cmd("cargo test")),
-                one_call("c2", "bash", cmd("cargo test")),
-                one_call("c3", "bash", cmd("cargo test --all")),
-                finish_blocked("cf"),
-            ];
-            let (_, backend, lines) = go(script, &tools, &config).await;
-            for line in &lines {
-                let event = line["event"].as_str().expect("event");
-                assert!(crate::transcript::EVENT_KINDS.contains(&event), "{event}");
-            }
-            assert_reconstruction_matches(&lines, &backend);
-            assert!(
-                backend.systems_seen()[0]
-                    .as_deref()
-                    .unwrap()
-                    .contains(MEMORY_SLICE_HEADING)
-            );
-        }
-
-        // ---- Memory::observe call sites (AC4) -------------------------------
-
-        /// A `run_checks` stand-in: red unless its input has `"ok": true`.
-        struct RunChecksTool;
-
-        #[async_trait]
-        impl Tool for RunChecksTool {
-            #[allow(clippy::unnecessary_literal_bound)]
-            fn name(&self) -> &str {
-                "run_checks"
-            }
-            fn schema(&self) -> Value {
-                json!({
-                    "name": "run_checks",
-                    "description": "run the gate",
-                    "input_schema": { "type": "object" },
-                })
-            }
-            async fn run(&self, input: Value, _ctx: &ToolCtx) -> ToolResult {
-                if input["ok"] == json!(true) {
-                    ToolResult::ok("checks passed")
-                } else {
-                    ToolResult::error("checks FAILED")
-                }
-            }
-        }
-
-        fn gate_registry() -> ToolRegistry {
-            let mut tools = registry_with_finish_and_echo();
-            tools.register("run_checks", Arc::new(RunChecksTool));
-            tools.register(
-                "edit_file",
-                Arc::new(TestTool::new("edit_file", "edit", "edited")),
-            );
-            tools
-        }
-
-        /// Run `script` under an Annotate `FakeMemory` built by `config`
-        /// from the task `do the task`; return the observe/after log.
-        async fn observe_log(
-            script: Vec<AssistantTurn>,
-            tools: &ToolRegistry,
-            config: impl FnOnce(RunConfig) -> RunConfig,
-        ) -> Vec<String> {
-            let fake = FakeMemory::new();
-            let log = Arc::clone(&fake.log);
-            let config = config(
-                RunConfig::new("do the task", 10).with_memory(Arc::new(fake), MemoryMode::Annotate),
-            );
-            go(script, tools, &config).await;
-            log.lock().unwrap().clone()
-        }
-
-        #[tokio::test]
-        async fn observe_reports_a_red_gate() {
-            let script = vec![
-                one_call("rc1", "run_checks", json!({})),
-                one_call("e1", "edit_file", json!({"path": "a"})),
-                one_call("rc2", "run_checks", json!({"ok": true})),
-                finish_blocked("cf"),
-            ];
-            let log = observe_log(script, &gate_registry(), |c| c).await;
-            assert_eq!(
-                log,
-                [
-                    "run_start:do the task",
-                    "turn:1::",
-                    "after:run_checks:1:true",
-                    "correction:gate_red:1:checks FAILED",
-                    "turn:2::",
-                    "after:edit_file:2:false",
-                    "turn:3::",
-                    "after:run_checks:3:false",
-                    "turn:4::",
-                    "finish:cf:4:false:blocked",
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn observe_reports_a_rejected_claim() {
-            let script = vec![
-                finish_call("c1", json!({"disposition": "done", "summary": "all set"})),
-                finish_blocked("c2"),
-            ];
-            let log = observe_log(script, &registry_with_finish_and_echo(), |c| {
-                c.with_checks(failing_runner())
-            })
-            .await;
-            assert_eq!(
-                log,
-                [
-                    "run_start:do the task",
-                    "turn:1::",
-                    "finish:c1:1:true:none",
-                    "correction:claim_rejected:1:finish(done): all set",
-                    "turn:2::",
-                    "finish:c2:2:false:blocked",
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn observe_reports_a_no_change_rejection() {
-            let script = vec![
-                finish_call("c1", json!({"disposition": "done", "summary": "nothing"})),
-                finish_blocked("c2"),
-            ];
-            let stub = Arc::new(StubChangeObserver::new(vec![
-                observed("?? a"),
-                observed("?? a"),
-            ]));
-            let log = observe_log(script, &registry_with_finish_and_echo(), |c| {
-                c.with_checks(passing_runner())
-                    .with_change_observer(stub as Arc<dyn ChangeObserver>)
-            })
-            .await;
-            assert_eq!(
-                log,
-                [
-                    "run_start:do the task".to_string(),
-                    "turn:1::".to_string(),
-                    "finish:c1:1:true:none".to_string(),
-                    format!("correction:no_change:1:{}", no_change_rejection_content()),
-                    "turn:2::".to_string(),
-                    "finish:c2:2:false:blocked".to_string(),
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn observe_reports_a_stop_terminal_nudge() {
-            let (tools, _) = registry_with_bash();
-            let script = vec![
-                one_call("b1", "bash", cmd("touch a")),
-                turn_with(
-                    vec![ContentBlock::Text("all done".into())],
-                    StopReason::EndTurn,
-                ),
-                finish_blocked("cf"),
-            ];
-            let log = observe_log(script, &tools, |c| c).await;
-            let expected = [
-                "turn:2::all done".to_string(),
-                format!(
-                    "correction:nudge:2:{}",
-                    prompt::render_nudge_prompt_unverified()
-                ),
-                "turn:3::".to_string(),
-                "finish:cf:3:false:blocked".to_string(),
-            ];
-            let mut at = 0;
-            for want in &expected {
-                let found = log[at..]
-                    .iter()
-                    .position(|e| e == want)
-                    .unwrap_or_else(|| panic!("{want} missing in order from {log:?}"));
-                at += found + 1;
-            }
-        }
-
-        #[tokio::test]
-        async fn observe_reports_a_green_static_nudge() {
-            let script = vec![
-                one_call("rc", "run_checks", json!({"ok": true})),
-                finish_blocked("cf"),
-            ];
-            let log = observe_log(script, &gate_registry(), |c| c.with_static_tree_k(1)).await;
-            assert_eq!(
-                log,
-                [
-                    "run_start:do the task".to_string(),
-                    "turn:1::".to_string(),
-                    "after:run_checks:1:false".to_string(),
-                    format!("correction:nudge:1:{}", prompt::render_nudge_prompt()),
-                    "turn:2::".to_string(),
-                    "finish:cf:2:false:blocked".to_string(),
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn observe_joins_reasoning_blocks() {
-            let script = vec![
-                turn_with(
-                    vec![
-                        ContentBlock::Reasoning {
-                            text: "r1".into(),
-                            opaque: None,
-                        },
-                        ContentBlock::Text("t1".into()),
-                        ContentBlock::Reasoning {
-                            text: "r2".into(),
-                            opaque: Some("sig".into()),
-                        },
-                        tool_call("c1", "echo", json!({"i": 1})),
-                    ],
-                    StopReason::ToolUse,
-                ),
-                finish_blocked("cf"),
-            ];
-            let log = observe_log(script, &registry_with_finish_and_echo(), |c| c).await;
-            let turn = log.iter().find(|e| e.starts_with("turn:1:")).expect("turn");
-            assert_eq!(turn, "turn:1:r1\n\nr2:t1");
-        }
-    }
-
     mod mcp_seam {
         use super::*;
         use crate::mcp::McpConnectReport;
@@ -24350,25 +21126,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_system_prompt_overrides_default_and_appends_memory_slice() {
+    async fn with_system_prompt_overrides_default() {
         let backend = MockBackend::from_turns(vec![finish_call(
             "c1",
             serde_json::json!({"disposition": "done", "summary": "done"}),
         )]);
         let tools = registry_with_finish_and_echo();
         let ctx = ToolCtx::stub();
-        let mem = Arc::new(memory_seam::FakeMemory::new().slice("KB slice line"));
         let config = RunConfig::new("do work", 3)
-            .with_system_prompt("Custom Tightbeam Runner System Prompt")
-            .with_memory(mem, crate::memory::MemoryMode::Annotate);
+            .with_system_prompt("Custom Tightbeam Runner System Prompt");
         let res = run(&backend, &tools, &ctx, &config).await;
         assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
         let systems = backend.systems_seen();
         assert_eq!(
             systems[0].as_deref(),
-            Some(
-                "Custom Tightbeam Runner System Prompt\n\n# Knowledge base memory\n\nKB slice line"
-            )
+            Some("Custom Tightbeam Runner System Prompt")
         );
     }
 
@@ -24669,7 +21441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_sink_emits_on_context_length_exceeded_and_memory_suppression() {
+    async fn event_sink_emits_on_context_length_exceeded() {
         let sink = Arc::new(RecordingEventSink::default());
         let backend = MockBackend::new(vec![
             Ok(turn_with(
@@ -24685,15 +21457,7 @@ mod tests {
         .with_context_limit_override(100_000);
         let tools = registry_with_finish_and_echo();
         let ctx = ToolCtx::stub();
-        let mem =
-            Arc::new(
-                memory_seam::FakeMemory::new().advice(|_| crate::memory::Advice::DenyOnce {
-                    fact: "avoid echo a=1".to_string(),
-                    entry_id: "kb-1".to_string(),
-                }),
-            );
         let config = RunConfig::new("test cle", 5)
-            .with_memory(mem, crate::memory::MemoryMode::DenyOnce)
             .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
         let res = run(&backend, &tools, &ctx, &config).await;
         assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
@@ -24704,7 +21468,7 @@ mod tests {
             super::EngineEvent::ToolCallResult {
                 iteration: 1,
                 call_id,
-                is_error: true,
+                is_error: false,
                 ..
             } if call_id == "c1"
         )));
@@ -24723,61 +21487,6 @@ mod tests {
                 trigger: CompactTrigger::ContextLengthExceeded,
                 ..
             }
-        )));
-    }
-
-    #[tokio::test]
-    async fn event_sink_emits_on_belief_check_suppression() {
-        let sink = Arc::new(RecordingEventSink::default());
-        let backend = MockBackend::from_turns(vec![
-            turn_with(
-                vec![tool_call("c1", "echo", serde_json::json!({"b": 1}))],
-                StopReason::ToolUse,
-            ),
-            finish_call(
-                "c2",
-                serde_json::json!({"disposition": "done", "summary": "done"}),
-            ),
-        ]);
-        let tools = registry_with_finish_and_echo();
-        let ctx = ToolCtx::stub();
-        let mem = Arc::new(memory_seam::FakeMemory::new().beliefs([Some(
-            crate::memory::BeliefCheckOutcome::Response(crate::memory::BeliefCheckResponse {
-                matches: vec![crate::memory::BeliefCheckMatch {
-                    entry_id: "kb-99".to_string(),
-                    corrected_fact: "do not call echo b=1".to_string(),
-                    score: 0.95,
-                }],
-                threshold: 0.8,
-                matcher_version: "v1".to_string(),
-                reason: "checked".to_string(),
-                candidates: 5,
-                scored: 5,
-            }),
-        )]));
-        let config = RunConfig::new("test belief sink", 5)
-            .with_memory(mem, crate::memory::MemoryMode::BeliefCheck)
-            .with_event_sink(Arc::clone(&sink) as Arc<dyn super::EngineEventSink>);
-        let res = run(&backend, &tools, &ctx, &config).await;
-        assert!(matches!(res.outcome, LoopOutcome::Finished(_)));
-
-        let events = sink.events.lock().expect("lock").clone();
-        assert!(events.iter().any(|e| matches!(
-            e,
-            super::EngineEvent::ToolCallStarted {
-                iteration: 1,
-                call_id,
-                ..
-            } if call_id == "c1"
-        )));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            super::EngineEvent::ToolCallResult {
-                iteration: 1,
-                call_id,
-                is_error: true,
-                ..
-            } if call_id == "c1"
         )));
     }
 
@@ -24947,7 +21656,6 @@ mod tests {
     mod resume_continue_tests {
         use super::super::{StopPolicy, alternation_violation, resume_continue};
         use super::*;
-        use crate::memory::MemoryMode;
 
         const RID: &str = "wake-task:1";
 
@@ -25712,9 +22420,7 @@ mod tests {
 
         #[tokio::test]
         async fn resume_continue_rerenders_system_and_tools_like_run() {
-            // MemoryMode::Off (the default) and the SAME config.task on both.
             let config = RunConfig::new("the-original-task-text", 5);
-            assert_eq!(config.memory_mode, MemoryMode::Off);
             let tools = registry_with_finish_and_echo();
             let ctx = ToolCtx::stub();
 

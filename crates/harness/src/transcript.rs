@@ -85,10 +85,7 @@
 //!   context window at which the previous turn's raw prompt triggers
 //!   compaction; `0` = disabled; the compiled default is
 //!   [`crate::engine::COMPACT_THRESHOLD_PCT`]. This is how an A/B experiment
-//!   proves its two arms really differ rather than assuming it),
-//!   `memory_mode` (the run's [`crate::memory::MemoryMode::as_str`]: `"off"`,
-//!   `"annotate"`, `"deny-once"` or `"belief-check"`; always present, and `"off"` never calls
-//!   the memory to produce it).
+//!   proves its two arms really differ rather than assuming it).
 //!
 //!   ```json
 //!   {"event":"run_start","ts":"2026-09-15T02:00:00Z","elapsed_ms":0,
@@ -102,23 +99,13 @@
 //!    "config":{"max_iterations":10,"max_tokens":128000,"max_tokens_source":"table","mode":"build",
 //!              "change_observer":"git","checks":"cargo test","answer_schema":null,
 //!              "wall_clock_secs":0,"token_budget":0,"static_tree_k":3,"max_nudges":2,"max_retries":3,
-//!              "compact_threshold_pct":90,"memory_mode":"off"}}
+//!              "compact_threshold_pct":90}}
 //!   ```
 //!
-//! - **`memory_slice`** — emitted once per invocation, immediately after
-//!   `run_start`, and ONLY when `run_start.config.memory_mode != "off"` (see
-//!   [`crate::memory`]). Fields: exactly `items` (the number of `- ` item
-//!   lines in the trimmed session slice; `0` when there is none), `chars`
-//!   (the trimmed slice's char count; `0` when there is none), `degraded`
-//!   (the [`crate::memory::Memory::degraded`] reason string when the memory
-//!   failed open to Off for this invocation, else `null`), `source` (the
-//!   [`crate::memory::Memory::label`]), `memory_tools` (the sorted names of
-//!   the memory tools actually registered) and `memory_tools_dropped` (the
-//!   sorted names dropped because they collided with a registered tool).
-//!   Plus `kb_session_id` (string) when the memory reports a session id to
-//!   a backing store ([`crate::memory::Memory::session_id`]); absent otherwise.
-//!   A degraded memory always records `items: 0`, `chars: 0` and empty tool
-//!   lists. The slice text itself is in `run_start.system`.
+//! - **`memory_slice`** — legacy transcript event kind retained in
+//!   [`EVENT_KINDS`] for historical transcript compatibility. Emitted with
+//!   `items`, `chars`, `degraded`, `source`, `memory_tools`,
+//!   `memory_tools_dropped`, and optional `kb_session_id`.
 //!
 //!   ```json
 //!   {"event":"memory_slice","ts":"2026-09-15T02:00:00Z","elapsed_ms":0,
