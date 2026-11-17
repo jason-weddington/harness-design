@@ -1,9 +1,8 @@
 //! Core agent-harness library.
 //!
 //! This is the loop that turns an LLM into an autonomous agent: prompt
-//! assembly, tool dispatch, model I/O, and state management. Right now it is a
-//! placeholder so the quality-gate harness has something to enforce against —
-//! the real harness loop lands next. See the project `CLAUDE.md` for goals.
+//! assembly, tool dispatch, model I/O, and state management. Backends include
+//! Anthropic, Bedrock, Ollama, and `OpenRouter`.
 
 pub mod anthropic;
 pub mod bedrock;
@@ -15,6 +14,7 @@ pub mod mined_harbor;
 pub mod mined_task;
 pub mod model;
 pub mod ollama;
+pub mod openrouter;
 pub mod prompt;
 pub mod ralph;
 pub mod run_record;

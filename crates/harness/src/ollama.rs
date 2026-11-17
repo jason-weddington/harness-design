@@ -1314,6 +1314,7 @@ fn map_response(body: ResponseBody) -> AssistantTurn {
         // never parsed here.
         cache_miss_reason: None,
         cache_diagnostics: None,
+        cost_usd: None,
     }
 }
 

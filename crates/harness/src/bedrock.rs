@@ -538,6 +538,7 @@ fn parse_converse_output(
         // Bedrock has no diagnostics wire shape — locked: never parsed here.
         cache_miss_reason: None,
         cache_diagnostics: None,
+        cost_usd: None,
     })
 }
 

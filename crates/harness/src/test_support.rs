@@ -369,6 +369,7 @@ mod tests {
             },
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         };
         let backend = MockBackend::from_turns(vec![turn]);
         let messages = [Message::User {

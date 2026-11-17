@@ -487,6 +487,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -506,6 +507,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 

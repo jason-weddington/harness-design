@@ -636,6 +636,7 @@ fn map_response(body: ResponseBody) -> (AssistantTurn, Option<String>) {
         },
         cache_miss_reason,
         cache_diagnostics: body.diagnostics,
+        cost_usd: None,
     };
     (turn, body.id)
 }

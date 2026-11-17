@@ -330,11 +330,11 @@ impl Usage {
 
 /// One full assistant response — `content` plus the per-turn metadata
 /// ([`Self::stop_reason`], [`Self::usage`]) the loop uses for control flow
-/// and accounting.
+/// and accounting, including provider-reported `OpenRouter` USD cost.
 ///
 /// Appending a turn to history is intentionally cheap: see
 /// [`From<AssistantTurn>`] for [`Message`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssistantTurn {
     pub content: Vec<ContentBlock>,
     pub stop_reason: StopReason,
@@ -342,7 +342,7 @@ pub struct AssistantTurn {
     /// Why this call's prompt-cache read missed (Anthropic cache
     /// diagnostics, GA, Anthropic-API-only) — `None` when the provider sent
     /// no diagnostics or the comparison was still pending/inconclusive.
-    /// Declared LAST with `#[serde(default)]` so transcripts/state JSON
+    /// Uses `#[serde(default)]` so transcripts/state JSON
     /// predating the field still deserialize.
     #[serde(default)]
     pub cache_miss_reason: Option<CacheMissReason>,
@@ -352,6 +352,9 @@ pub struct AssistantTurn {
     /// sent none.
     #[serde(default)]
     pub cache_diagnostics: Option<Value>,
+    /// USD reported by `OpenRouter`, never recomputed; None for other backends.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 impl AssistantTurn {
@@ -435,9 +438,12 @@ pub enum TransientKind {
     Timeout,
 }
 
-/// Why a terminal (non-retryable) backend failure happened.
+/// Why a terminal (non-retryable) backend failure happened, including `OpenRouter` credits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
+    /// Provider credits or quota exhausted (`OpenRouter` HTTP 402); not retryable.
+    /// Hosts map this to a usage-limit state.
+    UsageLimit,
     /// HTTP 401/403 — credentials are missing, invalid, or insufficient.
     Auth,
     /// HTTP 400 — request was malformed in a way the provider rejected.
@@ -462,7 +468,7 @@ pub enum TerminalKind {
 ///   which is the loop's job; the backend can't do it. Hence
 ///   [`Self::is_retryable`] is `false` for this variant.
 /// - [`Self::Terminal`] — the request will never work as-is (auth, schema,
-///   unknown model, …). Surface up.
+///   unknown model, exhausted `OpenRouter` credits, …). Surface up.
 /// - [`Self::Protocol`] — the provider returned a shape we can't parse. The
 ///   raw payload (if we have it) is attached for triage; this is a bug in
 ///   the adapter, not a retryable failure.
@@ -724,10 +730,22 @@ mod tests {
 
     // ---- chat read timeout: the shared hung-call guard ---------------------
 
+    #[test]
+    fn assistant_turn_cost_serde() {
+        let old = serde_json::json!({"content":[],"stop_reason":"EndTurn","usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null}});
+        let mut turn: AssistantTurn = serde_json::from_value(old).unwrap();
+        assert_eq!(turn.cost_usd, None);
+        turn.cost_usd = Some(0.0123);
+        assert_eq!(
+            serde_json::from_str::<AssistantTurn>(&serde_json::to_string(&turn).unwrap()).unwrap(),
+            turn
+        );
+    }
+
     #[allow(clippy::duration_suboptimal_units)]
     #[test]
     fn chat_read_timeout_is_pinned() {
-        assert_eq!(super::CHAT_READ_TIMEOUT, Duration::from_secs(900));
+        assert_eq!(super::CHAT_READ_TIMEOUT, Duration::from_mins(15));
         assert!(
             super::CHAT_READ_TIMEOUT > Duration::from_secs(409),
             "chat read timeout must exceed the measured 409 s worst legitimate turn (docs/design/07-num-ctx.md)"
@@ -801,6 +819,7 @@ mod tests {
             usage: sample_usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -954,6 +973,7 @@ mod tests {
             usage: sample_usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         };
         assert_eq!(turn.text(), "");
     }
@@ -984,6 +1004,7 @@ mod tests {
             usage: sample_usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         };
         let calls = turn.tool_calls();
         assert_eq!(calls.len(), 2);
@@ -999,6 +1020,7 @@ mod tests {
             usage: sample_usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         };
         assert!(turn.tool_calls().is_empty());
     }
@@ -1054,6 +1076,7 @@ mod tests {
         assert!(format!("{ctx}").contains("context length"));
 
         for kind in [
+            TerminalKind::UsageLimit,
             TerminalKind::Auth,
             TerminalKind::BadRequest,
             TerminalKind::UnknownModel,
@@ -1155,6 +1178,7 @@ mod tests {
                 },
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             })
         }
     }
@@ -1212,6 +1236,7 @@ mod tests {
                 },
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             })
         }
     }

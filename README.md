@@ -35,6 +35,9 @@ cargo test --doc --workspace       # doctests (nextest skips these)
 
 ## Backends
 
+`harness::openrouter::OpenRouterBackend` is a library backend consumed in-process;
+it is not selectable from `talos`.
+
 `talos run` selects a model backend from the environment (see `backend_from_env` in `crates/talos/src/main.rs`). Precedence: a `TALOS_BEDROCK` value that is non-empty after trimming selects the AWS Bedrock backend (Converse API) ahead of everything else; otherwise `TALOS_BACKEND` picks `anthropic` (default) or `ollama`.
 
 - `TALOS_BEDROCK` — set to any non-empty (after `.trim()`) value to run on AWS Bedrock (Converse API) instead of the Anthropic API or Ollama. This is for work machines that cannot call the Anthropic API directly. Credentials AND region resolve via the standard AWS chain (env/profile/SSO/IMDS — no keys in source). It wins over `TALOS_BACKEND` / `ANTHROPIC_*` / `OLLAMA_*`; an unset, empty, or whitespace-only value falls through to the `TALOS_BACKEND` match. Only `claude-haiku-5-5` / `claude-sonnet-5-5` / `claude-opus-5-5` (via `ANTHROPIC_MODEL`) are mapped to Bedrock inference-profile ids; anything else is rejected at construction.

@@ -6863,6 +6863,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -6879,6 +6880,7 @@ mod tests {
             usage,
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -19206,6 +19208,7 @@ mod tests {
             usage,
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -20132,6 +20135,7 @@ mod tests {
                 usage: hot_usage(95_000, 1, 0),
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             });
         }
         // Post-compaction turns: 500 then 700 reasoning chars. Their
@@ -20146,6 +20150,7 @@ mod tests {
                 usage: hot_usage(1, 1, 0),
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             });
         }
         script.push(finish_call(

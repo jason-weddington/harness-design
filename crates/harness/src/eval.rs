@@ -916,6 +916,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -940,6 +941,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -956,6 +958,7 @@ mod tests {
             usage: usage(),
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -1301,6 +1304,7 @@ mod tests {
             },
             cache_miss_reason: None,
             cache_diagnostics: None,
+            cost_usd: None,
         }
     }
 
@@ -1348,6 +1352,7 @@ mod tests {
                 },
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             },
             AssistantTurn {
                 content: vec![ContentBlock::ToolCall(ToolCallRequest {
@@ -1365,6 +1370,7 @@ mod tests {
                 },
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             },
             finish_done_turn_with_usage(30, 3, Some(10), Some(5)),
             // trial 1
@@ -1384,6 +1390,7 @@ mod tests {
                 },
                 cache_miss_reason: None,
                 cache_diagnostics: None,
+                cost_usd: None,
             },
             finish_done_turn_with_usage(50, 5, Some(12), Some(9)),
             // trial 2 — uncached (cache fields None, like an Ollama turn on a daemon < 0.33.3).
