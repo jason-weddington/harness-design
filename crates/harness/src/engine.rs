@@ -563,6 +563,8 @@ pub enum EngineEvent {
         offload_path: Option<PathBuf>,
         /// Execution duration in milliseconds.
         duration_ms: u64,
+        /// Number of image attachments returned by the tool.
+        image_count: usize,
     },
     /// In-run context compaction is about to walk the message history.
     CompactionStarted {
@@ -1411,6 +1413,8 @@ pub struct RunStats {
     /// is elided, reversibly, to a fresh offload path. Counted since THIS
     /// loop invocation.
     pub tool_results_elided: u32,
+    /// Images dropped during tier-2 compaction.
+    pub tool_images_dropped: u32,
     /// Disorientation signal 1 (design 08): `read_file` calls aimed at an
     /// offload path a compaction wrote — the agent re-reading an elided
     /// payload, i.e. the agent telling us the elision was too aggressive.
@@ -2200,6 +2204,7 @@ impl FinishOutcome {
                 call_id: call_id.to_string(),
                 content,
                 is_error: true,
+                images: Vec::new(),
             },
             finish: None,
             invalid_raw,
@@ -2258,6 +2263,7 @@ fn checks_rejected(
             call_id: call_id.to_string(),
             content: rejection_content(claim, &report),
             is_error: true,
+            images: Vec::new(),
         },
         finish: None,
         invalid_raw: None,
@@ -2358,6 +2364,7 @@ async fn handle_finish_call(
                         call_id: call_id.to_string(),
                         content: no_change_rejection_content(),
                         is_error: true,
+                        images: Vec::new(),
                     }
                 },
                 finish: accepted.then(|| Disposition::Done {
@@ -2524,6 +2531,7 @@ async fn handle_finish_call(
                         call_id: call_id.to_string(),
                         content: modified_workspace_rejection_content(&current),
                         is_error: true,
+                        images: Vec::new(),
                     },
                     finish: None,
                     invalid_raw: None,
@@ -2592,6 +2600,7 @@ fn ack(call_id: &str) -> UserBlock {
         call_id: call_id.to_string(),
         content: "finish acknowledged".to_string(),
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -2705,6 +2714,7 @@ pub async fn run(
         highest_compaction_tier: 0,
         compaction_tokens_reclaimed: 0,
         tool_results_elided: 0,
+        tool_images_dropped: 0,
         compaction_elided_rereads: 0,
         compaction_repeated_calls: 0,
         compaction_orphan_tool_results: 0,
@@ -2804,6 +2814,7 @@ pub async fn run_persisted(
         highest_compaction_tier: 0,
         compaction_tokens_reclaimed: 0,
         tool_results_elided: 0,
+        tool_images_dropped: 0,
         compaction_elided_rereads: 0,
         compaction_repeated_calls: 0,
         compaction_orphan_tool_results: 0,
@@ -2900,6 +2911,7 @@ pub async fn run_turn(
         highest_compaction_tier: 0,
         compaction_tokens_reclaimed: 0,
         tool_results_elided: 0,
+        tool_images_dropped: 0,
         compaction_elided_rereads: 0,
         compaction_repeated_calls: 0,
         compaction_orphan_tool_results: 0,
@@ -3252,6 +3264,7 @@ fn render_run_end_stats(stats: &RunStats) -> Value {
         "highest_compaction_tier": stats.highest_compaction_tier,
         "compaction_tokens_reclaimed": stats.compaction_tokens_reclaimed,
         "tool_results_elided": stats.tool_results_elided,
+        "tool_images_dropped": stats.tool_images_dropped,
         "compaction_elided_rereads": stats.compaction_elided_rereads,
         "compaction_repeated_calls": stats.compaction_repeated_calls,
         "compaction_orphan_tool_results": stats.compaction_orphan_tool_results,
@@ -3488,6 +3501,8 @@ pub struct CompactionElision {
     pub tool_name: String,
     /// Where the full, unelided `content` now lives.
     pub offload_path: PathBuf,
+    /// Image attachments discarded with this elision.
+    pub images_dropped: usize,
 }
 
 /// What one [`compact_history`] walk did — the mechanical shape both the
@@ -3796,6 +3811,7 @@ pub fn compact_history(
             let UserBlock::ToolResult {
                 call_id,
                 content: result_content,
+                images,
                 ..
             } = block
             else {
@@ -3861,7 +3877,9 @@ pub fn compact_history(
                 call_id: call_id.clone(),
                 tool_name: call.name.clone(),
                 offload_path: offload_path.clone(),
+                images_dropped: images.len(),
             });
+            images.clear();
             results_elided += 1;
             // Only `content` changes — `call_id` and `is_error` are the
             // steering signals and pass through untouched.
@@ -3960,6 +3978,11 @@ fn record_compaction(
     stats.compactions += 1;
     stats.highest_compaction_tier = stats.highest_compaction_tier.max(outcome.tier);
     stats.tool_results_elided += outcome.results_elided;
+    stats.tool_images_dropped += outcome
+        .elided
+        .iter()
+        .map(|e| u32::try_from(e.images_dropped).unwrap_or(u32::MAX))
+        .sum::<u32>();
     stats.compaction_orphan_tool_results += outcome.orphan_tool_results;
     compaction.reclaim_prompt_before = Some(raw_prompt_tokens);
     if compaction.pre_compaction_call_snapshot.is_none() {
@@ -3987,11 +4010,15 @@ fn record_compaction(
                 "elided": outcome
                     .elided
                     .iter()
-                    .map(|e| json!({
-                        "call_id": e.call_id,
-                        "tool_name": e.tool_name,
-                        "offload_path": e.offload_path.display().to_string(),
-                    }))
+                    .map(|e| {
+                        let mut value = json!({
+                            "call_id": e.call_id,
+                            "tool_name": e.tool_name,
+                            "offload_path": e.offload_path.display().to_string(),
+                        });
+                        if e.images_dropped > 0 { value["images_dropped"] = json!(e.images_dropped); }
+                        value
+                    })
                     .collect::<Vec<_>>(),
                 "orphan_tool_results": outcome.orphan_tool_results,
                 "orphan_tool_calls": outcome.orphan_tool_calls,
@@ -4465,6 +4492,8 @@ async fn run_loop_body(
     // is known and before the first iteration. All of `system`/`tool_schemas`/
     // `messages` are only serialized when the writer is enabled.
     if writer.is_enabled() {
+        let mut transcript_messages = messages.clone();
+        clear_history_images(&mut transcript_messages);
         let mut run_start = json!({
             "transcript_version": crate::transcript::TRANSCRIPT_VERSION,
             "harness_version": env!("CARGO_PKG_VERSION"),
@@ -4481,7 +4510,7 @@ async fn run_loop_body(
             "tree_baseline_duration_ms": tree_baseline_duration_ms,
             "system": system,
             "tools": Value::Array(tool_schemas.clone()),
-            "messages": serde_json::to_value(&messages).unwrap_or(Value::Null),
+            "messages": serde_json::to_value(&transcript_messages).unwrap_or(Value::Null),
             "config": {
                 "max_iterations": config.max_iterations,
                 "max_tokens": opening_cap_resolution.max_tokens,
@@ -4746,22 +4775,24 @@ async fn run_loop_body(
         // iteration — `stats.iterations` is NOT re-incremented per retry.
         stats.iterations += 1;
         if writer.is_enabled() {
-            writer.emit(
-                "model_request",
-                json!({
-                    "iteration": stats.iterations,
-                    "message_count": messages.len(),
-                    "block_count": history_block_count(&messages),
-                    // The exact `req.params.max_tokens` sent THIS iteration —
-                    // additive on the v1 wire so the per-turn cap is auditable
-                    // on the derived lane, where it moves turn to turn.
-                    "max_tokens": turn_cap,
-                    // The rule that fired (or was resolved for) this pass's
-                    // compaction walk; null when disabled / no limit / no
-                    // measured prompt. Emitted even for tier-0 walks.
-                    "compact_trigger": compact_trigger.map(CompactTrigger::as_str),
-                }),
-            );
+            let mut request_event = json!({
+                "iteration": stats.iterations,
+                "message_count": messages.len(),
+                "block_count": history_block_count(&messages),
+                // The exact `req.params.max_tokens` sent THIS iteration —
+                // additive on the v1 wire so the per-turn cap is auditable
+                // on the derived lane, where it moves turn to turn.
+                "max_tokens": turn_cap,
+                // The rule that fired (or was resolved for) this pass's
+                // compaction walk; null when disabled / no limit / no
+                // measured prompt. Emitted even for tier-0 walks.
+                "compact_trigger": compact_trigger.map(CompactTrigger::as_str),
+            });
+            let (count, base64_chars) = history_image_sizes(&messages);
+            if count > 0 {
+                request_event["images"] = json!({"count": count, "base64_chars": base64_chars, "delivered": backend.accepts_images()});
+            }
+            writer.emit("model_request", request_event);
         }
         let mut attempt = 0u32;
         // `(AssistantTurn, attempts_made, latency_of_the_successful_call)` on
@@ -5454,6 +5485,7 @@ async fn run_loop_body(
                         call_id: call.id.clone(),
                         name: call.name.clone(),
                         summary: content.clone(),
+                        image_count: 0,
                         is_error: *is_error,
                         offload_path: None,
                         duration_ms,
@@ -5464,6 +5496,7 @@ async fn run_loop_body(
                         call_id,
                         content,
                         is_error,
+                        ..
                     } = &outcome.result
                     else {
                         unreachable!("handle_finish_call always returns a ToolResult");
@@ -5630,6 +5663,7 @@ async fn run_loop_body(
                         call_id: call.id.clone(),
                         name: call.name.clone(),
                         summary: result.summary.clone(),
+                        image_count: result.images.len(),
                         is_error: result.is_error,
                         offload_path: result.offload_path.clone(),
                         duration_ms,
@@ -5638,27 +5672,26 @@ async fn run_loop_body(
 
                 let content = render_tool_result(&result);
                 if writer.is_enabled() {
-                    writer.emit(
-                        "tool_result",
-                        json!({
-                            "iteration": stats.iterations,
-                            "call_id": call.id,
-                            "tool_name": call.name,
-                            "is_error": result.is_error,
-                            "content": content,
-                            "offload_path": result
-                                .offload_path
-                                .as_ref()
-                                .map(|path| path.display().to_string()),
-                            "duration_ms": duration_ms,
-                        }),
-                    );
+                    let mut event = json!({
+                        "iteration": stats.iterations,
+                        "call_id": call.id,
+                        "tool_name": call.name,
+                        "is_error": result.is_error,
+                        "content": content,
+                        "offload_path": result.offload_path.as_ref().map(|path| path.display().to_string()),
+                        "duration_ms": duration_ms,
+                    });
+                    if !result.images.is_empty() {
+                        event["images"] = json!(result.images.iter().map(|image| json!({"media_type": image.media_type, "base64_chars": image.data.len()})).collect::<Vec<_>>());
+                    }
+                    writer.emit("tool_result", event);
                 }
-
+                let images = audited_tool_images(&result, &call.id, &call.name, writer);
                 results.push(UserBlock::ToolResult {
                     call_id: call.id.clone(),
                     content,
                     is_error: result.is_error,
+                    images,
                 });
 
                 // Observe the actual tool ToolResult for finish-recovery
@@ -5703,6 +5736,7 @@ async fn run_loop_body(
             }
         }
         messages.push(Message::User { content: results });
+        retain_history_images(&mut messages);
 
         // Mirror the finish-recovery done-oracle into RunStats so EVERY
         // terminal (StoppedWithoutFinish, MaxIterations, Finished, the recovery
@@ -6109,6 +6143,7 @@ pub async fn reconcile_crash_tail(
     // with no matching Result (dangling Started or never started) get the
     // synthetic is_error "interrupted by host restart" block.
     //
+    // Image attachments are not restored here; reconciliation stays text-only.
     // Known fidelity limit: the event log stores `ToolResult.summary` only
     // (the audit record deliberately omits the full rendered detail), so a
     // reconciled completed call feeds the model a terser — but true — result
@@ -6125,11 +6160,13 @@ pub async fn reconcile_crash_tail(
                 call_id: call.id.clone(),
                 content: summary,
                 is_error,
+                images: Vec::new(),
             },
             None => UserBlock::ToolResult {
                 call_id: call.id.clone(),
                 content: "interrupted by host restart".to_string(),
                 is_error: true,
+                images: Vec::new(),
             },
         });
     }
@@ -6426,6 +6463,7 @@ async fn resume_impl(
         highest_compaction_tier: 0,
         compaction_tokens_reclaimed: 0,
         tool_results_elided: 0,
+        tool_images_dropped: 0,
         compaction_elided_rereads: 0,
         compaction_repeated_calls: 0,
         compaction_orphan_tool_results: 0,
@@ -6610,6 +6648,73 @@ fn retry_delay(base: Duration, attempt: u32) -> Duration {
     base * 2u32.pow(attempt)
 }
 
+/// Number of recent image-bearing tool results retained in checkpoints.
+pub const IMAGE_HISTORY_RETAIN: usize = 4;
+
+fn clear_history_images(messages: &mut [Message]) {
+    for message in messages {
+        if let Message::User { content } = message {
+            for block in content {
+                if let UserBlock::ToolResult { images, .. } = block {
+                    images.clear();
+                }
+            }
+        }
+    }
+}
+
+fn history_image_sizes(messages: &[Message]) -> (usize, usize) {
+    let mut count = 0;
+    let mut chars = 0;
+    for message in messages {
+        if let Message::User { content } = message {
+            for block in content {
+                if let UserBlock::ToolResult { images, .. } = block {
+                    count += images.len();
+                    chars += images.iter().map(|image| image.data.len()).sum::<usize>();
+                }
+            }
+        }
+    }
+    (count, chars)
+}
+
+fn retain_history_images(messages: &mut [Message]) {
+    let mut retained = 0;
+    for message in messages.iter_mut().rev() {
+        if let Message::User { content } = message {
+            for block in content.iter_mut().rev() {
+                if let UserBlock::ToolResult { images, .. } = block
+                    && !images.is_empty()
+                {
+                    retained += 1;
+                    if retained > IMAGE_HISTORY_RETAIN {
+                        images.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn audited_tool_images(
+    result: &ToolResult,
+    call_id: &str,
+    tool_name: &str,
+    writer: &mut TranscriptWriter,
+) -> Vec<model::ToolImage> {
+    if result.is_error && !result.images.is_empty() {
+        writer.emit("contract_violation", json!({"kind":"error_result_with_images", "call_id":call_id, "tool_name":tool_name, "image_count":result.images.len()}));
+        return Vec::new();
+    }
+    result.images.iter().filter_map(|image| {
+        if !model::IMAGE_MEDIA_TYPES.contains(&image.media_type.as_str()) || aws_smithy_types::base64::decode(&image.data).is_err() {
+            writer.emit("contract_violation", json!({"kind":"invalid_tool_image", "call_id":call_id, "media_type":image.media_type}));
+            None
+        } else { Some(image.clone()) }
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6626,9 +6731,11 @@ mod tests {
         render_tool_result, resolve_compact_trigger, resume, retry_delay, run, run_id,
         run_persisted, should_compact, token_budget_breached,
     };
+    use super::{audited_tool_images, clear_history_images};
     use crate::exec::{
         ChangeEvidence, ChangeObserver, CheckCommand, CheckReport, ChecksRunner, TreeObservation,
     };
+    use crate::model;
     use crate::model::ModelBackend;
     use crate::model::{
         AssistantTurn, BackendError, ContentBlock, MaxTokensSource, Message, OutputCapResolution,
@@ -7047,6 +7154,7 @@ mod tests {
                     call_id,
                     content,
                     is_error,
+                    ..
                 } if call_id == "call-finish" => Some((content.clone(), *is_error)),
                 _ => None,
             }),
@@ -7145,6 +7253,7 @@ mod tests {
                     call_id,
                     content,
                     is_error,
+                    ..
                 } if call_id == "c-bad" => Some((content.clone(), *is_error)),
                 _ => None,
             }),
@@ -7201,6 +7310,7 @@ mod tests {
                     call_id,
                     content,
                     is_error,
+                    ..
                 } if call_id == "c-bad" => Some((content.clone(), *is_error)),
                 _ => None,
             }),
@@ -7299,6 +7409,7 @@ mod tests {
                     call_id,
                     content,
                     is_error,
+                    ..
                 } if call_id == "c-bad" => Some((content.clone(), *is_error)),
                 _ => None,
             }),
@@ -8231,6 +8342,7 @@ mod tests {
             highest_compaction_tier: 0,
             compaction_tokens_reclaimed: 0,
             tool_results_elided: 0,
+            tool_images_dropped: 0,
             compaction_elided_rereads: 0,
             compaction_repeated_calls: 0,
             compaction_orphan_tool_results: 0,
@@ -9839,6 +9951,7 @@ mod tests {
                         call_id,
                         content,
                         is_error,
+                        ..
                     } => {
                         assert_eq!(call_id, "c-bad");
                         assert!(*is_error);
@@ -9856,6 +9969,7 @@ mod tests {
                         call_id,
                         content,
                         is_error,
+                        ..
                     } => {
                         assert_eq!(call_id, "c-good");
                         assert!(!is_error);
@@ -10779,6 +10893,7 @@ mod tests {
                 call_id: "c-echo".to_string(),
                 content: "{}".to_string(),
                 is_error: false,
+                images: Vec::new(),
             }],
         };
         let pre_messages = vec![task_seed.clone(), asst.clone(), tool_result.clone()];
@@ -11029,6 +11144,7 @@ mod tests {
                         call_id,
                         content: c,
                         is_error,
+                        ..
                     } => {
                         assert_eq!(call_id, "id-call1");
                         assert!(!is_error, "call1 was completed successfully");
@@ -11044,6 +11160,7 @@ mod tests {
                         call_id,
                         content: c,
                         is_error,
+                        ..
                     } => {
                         assert_eq!(call_id, "id-call2");
                         assert!(is_error, "call2 must be is_error=true (interrupted)");
@@ -12266,6 +12383,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, ECHO_CALL_ID, "block[0] call_id must be echo");
                 assert!(
@@ -12286,6 +12404,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, PANICKY_CALL_ID, "block[1] call_id must be panicky");
                 assert!(
@@ -12419,6 +12538,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, "id-a");
                 assert_eq!(
@@ -12463,6 +12583,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, "id-a");
                 assert_eq!(content, "real output a");
@@ -14499,6 +14620,7 @@ mod tests {
                         call_id: line["call_id"].as_str().expect("call_id").to_string(),
                         content: line["content"].as_str().expect("content").to_string(),
                         is_error: line["is_error"].as_bool().expect("is_error"),
+                        images: Vec::new(),
                     });
                 }
                 "harness_message" => {
@@ -14539,7 +14661,10 @@ mod tests {
     /// `run_start.system` against the first turn's system prompt.
     fn assert_reconstruction_matches(lines: &[serde_json::Value], backend: &MockBackend) {
         let (requests, run_start) = reconstruct_transcript(lines);
-        let seen = backend.messages_seen();
+        let mut seen = backend.messages_seen();
+        for history in &mut seen {
+            clear_history_images(history);
+        }
         let systems = backend.systems_seen();
         assert_eq!(
             run_start["system"],
@@ -15161,6 +15286,7 @@ mod tests {
                 call_id: "c-echo".to_string(),
                 content: "{}".to_string(),
                 is_error: false,
+                images: Vec::new(),
             }],
         };
         let pre_messages = vec![task_seed.clone(), asst.clone(), tool_result.clone()];
@@ -15513,6 +15639,7 @@ mod tests {
             highest_compaction_tier: 0,
             compaction_tokens_reclaimed: 0,
             tool_results_elided: 0,
+            tool_images_dropped: 0,
             compaction_elided_rereads: 0,
             compaction_repeated_calls: 0,
             compaction_orphan_tool_results: 0,
@@ -16592,7 +16719,8 @@ mod tests {
             Message::User { content }
                 if content.iter().any(|b| matches!(
                     b,
-                    UserBlock::ToolResult { call_id, content, is_error }
+                    UserBlock::ToolResult { call_id, content, is_error, ..
+                    }
                         if *call_id == "c-bad"
                             && *is_error
                             && *content == invalid_disposition_rejection_content("<missing>", true)
@@ -18321,6 +18449,231 @@ mod tests {
         assert!(should_compact(1_048_576, 1_000_000, COMPACT_THRESHOLD_PCT));
     }
 
+    fn png_image() -> model::ToolImage {
+        model::ToolImage {
+            media_type: "image/png".into(),
+            data: aws_smithy_types::base64::encode(crate::test_support::TEST_PNG),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_read_feedback_retention_and_metadata_only_transcript() {
+        for delivered in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("images.jsonl");
+            std::fs::write(dir.path().join("pixel.png"), crate::test_support::TEST_PNG).unwrap();
+            std::fs::write(dir.path().join("text"), "plain").unwrap();
+            let mut script: Vec<_> = (0..6)
+                .map(|i| {
+                    turn_with(
+                        vec![tool_call(
+                            &format!("c{i}"),
+                            "read_file",
+                            serde_json::json!({"path":"pixel.png"}),
+                        )],
+                        StopReason::ToolUse,
+                    )
+                })
+                .collect();
+            script.push(turn_with(
+                vec![tool_call(
+                    "text",
+                    "read_file",
+                    serde_json::json!({"path":"text"}),
+                )],
+                StopReason::ToolUse,
+            ));
+            script.push(finish_call(
+                "cf",
+                serde_json::json!({"disposition":"done","summary":"ok"}),
+            ));
+            let backend = MockBackend::from_turns(script).with_accepts_images(delivered);
+            let tools = registry_with_finish_echo_read_file();
+            let ctx = plain_ctx(dir.path());
+            let config =
+                RunConfig::new("read the images", 10).with_transcript(path.clone(), "images");
+            run(&backend, &tools, &ctx, &config).await;
+            let seen = backend.messages_seen();
+            let second = seen[1].last().unwrap();
+            assert!(
+                matches!(second,Message::User{content} if matches!(&content[0],UserBlock::ToolResult{images,..} if images==&vec![png_image()]))
+            );
+            let final_history = seen.last().unwrap();
+            let results: Vec<_> = final_history
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User { content } => Some(content),
+                    Message::Assistant { .. } => None,
+                })
+                .flatten()
+                .filter_map(|b| match b {
+                    UserBlock::ToolResult {
+                        call_id,
+                        content,
+                        images,
+                        ..
+                    } => Some((call_id, content, images)),
+                    UserBlock::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(results.len(), 7);
+            for (i, (id, text, images)) in results[..6].iter().enumerate() {
+                assert_eq!(id.as_str(), format!("c{i}"));
+                assert_eq!(
+                    text.as_str(),
+                    format!(
+                        "pixel.png: image/png image, {} bytes",
+                        crate::test_support::TEST_PNG.len()
+                    )
+                );
+                assert_eq!(images.len(), usize::from(i >= 2));
+            }
+            assert!(results[6].2.is_empty());
+            let lines = read_transcript_lines(&path);
+            let tool_lines: Vec<_> = lines
+                .iter()
+                .filter(|line| line["event"] == "tool_result")
+                .collect();
+            assert_eq!(
+                tool_lines[0]["images"],
+                serde_json::json!([{"media_type":"image/png","base64_chars":png_image().data.len()}])
+            );
+            assert!(tool_lines[6].get("images").is_none());
+            let requests: Vec<_> = lines
+                .iter()
+                .filter(|line| line["event"] == "model_request")
+                .collect();
+            assert!(requests[0].get("images").is_none());
+            assert_eq!(
+                requests[1]["images"],
+                serde_json::json!({"count":1,"base64_chars":png_image().data.len(),"delivered":delivered})
+            );
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(&png_image().data)
+            );
+            assert_reconstruction_matches(&lines, &backend);
+        }
+    }
+
+    #[test]
+    fn invalid_and_error_images_are_audited_and_dropped() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let cfg = crate::transcript::TranscriptConfig {
+            path: path.clone(),
+            label: "audit".into(),
+        };
+        let mut writer = TranscriptWriter::open(Some(&cfg));
+        assert!(
+            audited_tool_images(
+                &ToolResult::error("bad").with_images(vec![png_image()]),
+                "a",
+                "read_file",
+                &mut writer
+            )
+            .is_empty()
+        );
+        for image in [
+            model::ToolImage {
+                media_type: "image/bmp".into(),
+                data: "eA==".into(),
+            },
+            model::ToolImage {
+                media_type: "image/png".into(),
+                data: "!!!".into(),
+            },
+        ] {
+            assert!(
+                audited_tool_images(
+                    &ToolResult::ok("bad").with_images(vec![image]),
+                    "b",
+                    "read_file",
+                    &mut writer
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(
+            audited_tool_images(
+                &ToolResult::ok("ok").with_images(vec![png_image()]),
+                "c",
+                "read_file",
+                &mut writer
+            ),
+            vec![png_image()]
+        );
+        let lines = read_transcript_lines(&path);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["kind"], "error_result_with_images");
+        assert_eq!(lines[0]["image_count"], 1);
+        assert_eq!(lines[1]["kind"], "invalid_tool_image");
+        assert_eq!(lines[2]["kind"], "invalid_tool_image");
+    }
+
+    #[test]
+    fn compaction_drops_only_old_image_attachments_and_counts_them() {
+        let mut messages = paired_history(12);
+        for idx in [2, 24] {
+            if let Message::User { content } = &mut messages[idx]
+                && let UserBlock::ToolResult { images, .. } = &mut content[0]
+            {
+                images.push(png_image());
+            }
+        }
+        let recent = messages[24].clone();
+        let mut text_only = messages.clone();
+        clear_history_images(&mut text_only);
+        let ctx = ToolCtx::stub();
+        let outcome = compact_history(&mut messages, &ctx, 10, 2000, 7);
+        compact_history(&mut text_only, &ctx, 10, 2000, 7);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("compact.jsonl");
+        let cfg = crate::transcript::TranscriptConfig {
+            path: path.clone(),
+            label: "compact".into(),
+        };
+        let mut writer = TranscriptWriter::open(Some(&cfg));
+        let mut stats = zero_stats();
+        let mut compaction = super::CompactionLoopState::default();
+        super::record_compaction(
+            &outcome,
+            &mut stats,
+            &mut compaction,
+            &mut writer,
+            7,
+            "threshold",
+            100_000,
+            95_000,
+            16_384,
+            90,
+        );
+        assert_eq!(stats.tool_images_dropped, 1);
+        let lines = read_transcript_lines(&path);
+        assert_eq!(lines[0]["elided"][0]["images_dropped"], 1);
+        assert!(lines[0]["elided"][1].get("images_dropped").is_none());
+        assert_eq!(outcome.elided[0].images_dropped, 1);
+        assert_eq!(messages[24], recent);
+        assert!(
+            matches!(&messages[2],Message::User{content} if matches!(&content[0],UserBlock::ToolResult{images,..} if images.is_empty()))
+        );
+        // Stub payloads are identical except for the independently allocated offload path.
+        let result_text = |message: &Message| match message {
+            Message::User { content } => match &content[0] {
+                UserBlock::ToolResult { content, .. } => content
+                    .split("; full output at ")
+                    .next()
+                    .unwrap()
+                    .to_string(),
+                UserBlock::Text(_) => panic!("result"),
+            },
+            Message::Assistant { .. } => panic!("user"),
+        };
+        assert_eq!(result_text(&messages[2]), result_text(&text_only[2]));
+        assert_eq!(compact_history(&mut messages, &ctx, 10, 2000, 7).tier, 0);
+    }
+
     /// A reasoning block for hand-made histories.
     fn reasoning_block(text: &str) -> ContentBlock {
         ContentBlock::Reasoning {
@@ -18371,6 +18724,7 @@ mod tests {
                     call_id: id,
                     content: format!("result {i}"),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             });
         }
@@ -18584,6 +18938,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, "c0");
                 assert_eq!(content, expected0, "the pinned stub, byte for byte");
@@ -18629,6 +18984,7 @@ mod tests {
                     call_id: format!("c{i}"),
                     content: "x".to_string(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             });
         }
@@ -18770,6 +19126,7 @@ mod tests {
             call_id: "ghost".to_string(),
             content: orphan_content.to_string(),
             is_error: true,
+            images: Vec::new(),
         });
         // A dangling ToolCall with no result (the mirror orphan).
         let Message::Assistant { content } = messages.get_mut(21).expect("assistant") else {
@@ -18801,6 +19158,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             }) => {
                 assert_eq!(call_id, "ghost");
                 assert_eq!(content, orphan_content, "orphan never elided");
@@ -19002,6 +19360,7 @@ mod tests {
                     call_id: "ollama-call-0".to_string(),
                     content: format!("result {i}"),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             });
         }
@@ -19134,6 +19493,7 @@ mod tests {
                 call_id: "ollama-call-0".to_string(),
                 content: synthetic.to_string(),
                 is_error: false,
+                images: Vec::new(),
             }],
         });
         let before = messages.clone();
@@ -19164,6 +19524,7 @@ mod tests {
                 call_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(call_id, "ollama-call-0");
                 assert_eq!(content, synthetic, "the unpaired result is untouched");
@@ -21331,6 +21692,7 @@ mod tests {
                         call_id: "dangling-call-1".to_string(),
                         content: "interrupted by host restart".to_string(),
                         is_error: true,
+                        images: Vec::new(),
                     },
                     UserBlock::Text("Continue after interrupt".to_string()),
                 ],
@@ -21554,6 +21916,7 @@ mod tests {
                         call_id: "c1".to_string(),
                         content: "{\"x\":1}".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     UserBlock::Text("steered after tool".to_string()),
                 ],
@@ -21722,6 +22085,57 @@ mod tests {
 
         async fn load(store: &Arc<dyn RunStore>, rid: &str) -> RunRecord {
             store.load(rid).await.expect("load").expect("present")
+        }
+
+        #[tokio::test]
+        async fn resume_continue_keeps_checkpoint_images_but_redacts_run_start() {
+            let mut record = terminal_record(done_disposition());
+            record.messages = vec![
+                user_text("task"),
+                Message::Assistant {
+                    content: vec![tool_call(
+                        "image",
+                        "read_file",
+                        serde_json::json!({"path":"pixel.png"}),
+                    )],
+                },
+                Message::User {
+                    content: vec![UserBlock::ToolResult {
+                        call_id: "image".into(),
+                        content: "image summary".into(),
+                        is_error: false,
+                        images: vec![png_image()],
+                    }],
+                },
+                assistant_text("done"),
+            ];
+            let store = seed(&record).await;
+            let backend = finish_done_backend();
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("resume-images.jsonl");
+            let config = RunConfig::new("task", 5).with_transcript(path.clone(), "images");
+            resume_continue(
+                &backend,
+                &registry_with_finish_and_echo(),
+                &ToolCtx::stub(),
+                &config,
+                store,
+                RID,
+                "inspect again",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                super::super::history_image_sizes(&backend.messages_seen()[0]).0,
+                1
+            );
+            let lines = read_transcript_lines(&path);
+            assert_eq!(lines[0]["event"], "run_start");
+            assert!(
+                !serde_json::to_string(&lines[0])
+                    .unwrap()
+                    .contains(&png_image().data)
+            );
         }
 
         #[tokio::test]
@@ -21943,6 +22357,7 @@ mod tests {
                         call_id: "c-e".to_string(),
                         content: "{}".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     }],
                 },
             ];
@@ -22085,6 +22500,7 @@ mod tests {
                             call_id: "c1".to_string(),
                             content: "interrupted by host restart".to_string(),
                             is_error: true,
+                            images: Vec::new(),
                         },
                         UserBlock::Text("rebase onto main".to_string()),
                     ],

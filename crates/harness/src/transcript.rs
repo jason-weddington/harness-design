@@ -241,7 +241,9 @@
 //!   carries), `tier` (1 = reasoning tail-truncated only,
 //!   2 = at least one tool-result payload elided), `elided` (an array of
 //!   `{call_id, tool_name, offload_path}` — one entry per elided result, in
-//!   history order), `orphan_tool_results`, `orphan_tool_calls` (runtime
+//!   history order, with `images_dropped` only when its count is greater than
+//!   zero; image bytes are discarded, and only text is offloaded),
+//!   `orphan_tool_results`, `orphan_tool_calls` (runtime
 //!   tripwires, 0 expected), `reasoning_blocks_truncated`,
 //!   `reasoning_chars_dropped`, `prompt_tokens_before` (the raw prompt the
 //!   trigger fired on — the same value as `raw_prompt_tokens`, recorded so
@@ -282,7 +284,11 @@
 //!   present even when the walk changed nothing, since a tier-0 walk emits no
 //!   `compaction` event — the event's `trigger` is the join key, and per-leg
 //!   rewrite cost is read as the following
-//!   `model_response.usage.cache_read_tokens`). Deliberately lean — it
+//!   `model_response.usage.cache_read_tokens`), `images`
+//!   (`{count, base64_chars, delivered}`, omitted when count is zero). Image
+//!   counts and base64 character totals cover all tool-result attachments in
+//!   outgoing history; `delivered` is `backend.accepts_images()`. No image
+//!   payload is logged. Deliberately lean — it
 //!   does not re-dump history; a reader reconstructs it (see
 //!   "Reconstruction" below).
 //!
@@ -338,7 +344,10 @@
 //!   [`crate::model::UserBlock::ToolResult`]'s `content`), `offload_path`
 //!   (always present — the offload path display string for calls routed
 //!   through [`crate::tool::ToolRegistry::invoke`], `null` for finish-routed
-//!   calls), `duration_ms`. ONLY for a call routed through the harness's
+//!   calls), `duration_ms`, `images` (`[{media_type, base64_chars}]`, present
+//!   only when non-empty; metadata only, never the base64 data). Attachments
+//!   are not reconstructible: transcript readers set `images: []`. ONLY for
+//!   a call routed through the harness's
 //!   finish-acceptance path does it ALSO carry `finish_accepted`,
 //!   `finish_verification` (the [`crate::exec::CheckReport`], or `null` when
 //!   no checks ran), `finish_change` (the
@@ -455,7 +464,8 @@
 //!   `answer_schema_rejection_streak_resets`,
 //!   `tree_baseline_unobservable`,
 //!   `compactions`, `highest_compaction_tier`, `compaction_tokens_reclaimed`,
-//!   `tool_results_elided`, `compaction_elided_rereads`,
+//!   `tool_results_elided`, `tool_images_dropped` (attachments discarded by
+//!   tier-2 compaction), `compaction_elided_rereads`,
 //!   `compaction_repeated_calls`, `compaction_orphan_tool_results`,
 //!   `compaction_pre_reasoning_chars_sum`, `compaction_pre_reasoning_turns`,
 //!   `post_compaction_reasoning_chars`, `memory_annotations`,
@@ -516,10 +526,12 @@
 //!             "cache_miss_other":0,"cache_missed_input_tokens":0}}
 //!   ```
 //!
-//! - **`contract_violation`** — emitted from the same choke point as
-//!   `run_end`, and ONLY when a terminal invariant the type system cannot
-//!   enforce was broken. A correct run never emits it. Fields: `kind`,
-//!   `run_id` (or `null`), plus the kind-specific evidence field. The three
+//! - **`contract_violation`** — emitted when a runtime invariant the type
+//!   system cannot enforce is broken. Terminal audits run at the same choke
+//!   point as `run_end` and carry `kind`, `run_id` (or `null`), plus
+//!   kind-specific evidence. Image audits run mid-loop at the tool-result
+//!   feed-back point and carry `kind` plus the fields listed below; they
+//!   drop the offending attachments without terminating the run. The five
 //!   `kind` values:
 //!
 //!   - `"done_with_unchanged_tree"` — the leg-3 invariant: a
@@ -532,6 +544,12 @@
 //!     terminal carrying a `result` that does not validate against the run's
 //!     configured schema. Carries the non-empty `errors` array from
 //!     re-running that validation at the choke point.
+//!
+//!   - `"error_result_with_images"` — an error tool result carried images.
+//!     Carries `call_id`, `tool_name`, `image_count`; all images are dropped.
+//!   - `"invalid_tool_image"` — an attachment has an unsupported media type
+//!     or undecodable base64. Carries `call_id`, `media_type`; that image
+//!     is dropped. Neither image-audit kind carries `run_id` or image data.
 //!
 //! - **`budget_breach`** — emitted from the wall-clock breach site (top of a
 //!   loop iteration, or the post-loop evaluation) BEFORE the terminal
@@ -571,6 +589,10 @@
 //!    "armed_tokens":200000,"consumed_tokens":200000,"iteration":41}
 //!   ```
 //!
+//! Image-bearing `tool_result` events additionally contain `images`: an array
+//! of `{media_type, base64_chars}` metadata, omitted when empty. Image bytes
+//! never appear in the transcript.
+//!
 //! ## Nested shapes (externally tagged serde)
 //!
 //! - `stop_reason`: `"ToolUse"` (unit variant) or `{"Other":".."}` (newtype).
@@ -586,11 +608,13 @@
 //! - `change`: `"TreeChanged"` / `"TreeUnchanged"` (unit variants) or
 //!   `{"Unobservable":{"reason":".."}}`.
 //!
+//! `ToolResult` image attachments are not reconstructible from this transcript.
+//! Checkpoints carry images; transcript readers set `images: []`.
 //! Object key order within a line is unspecified.
 //!
 //! ## Reconstruction contract
 //!
-//! The full message history is reconstructible from one run block using only
+//! The text message history is reconstructible from one run block using only
 //! `run_start.messages` + `model_response` + `tool_result` +
 //! `harness_message` + `compaction` (a reader ignores `model_request`,
 //! `backend_error`, `iteration_end`, `memory_slice`, `memory_advice`,
@@ -599,7 +623,8 @@
 //! 1. Start from `run_start.messages`.
 //! 2. On `model_response`, push `Message::Assistant { content }`.
 //! 3. On `tool_result`, append a `UserBlock::ToolResult { call_id, content,
-//!    is_error }` to a pending batch.
+//!    is_error, images: Vec::new() }` to a pending batch. Images are not
+//!    reconstructible: only metadata is logged, and readers set `images: []`.
 //! 4. On `harness_message` with `placement == "appended_to_tool_results"`,
 //!    append a `UserBlock::Text(text)` to that same pending batch.
 //! 5. On `harness_message` with `placement == "new_user_message"`, first flush

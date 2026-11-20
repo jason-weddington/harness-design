@@ -25,6 +25,7 @@ pub struct OpenRouterBackend {
     model: String,
     base_url: String,
     api_key: Option<String>,
+    vision: bool,
     think: Option<ThinkLevel>,
     context_window: Option<u32>,
     referer: String,
@@ -55,12 +56,20 @@ impl OpenRouterBackend {
             model: model.into(),
             base_url: base_url.into(),
             api_key: None,
+            vision: false,
             think: None,
             context_window: None,
             referer: OPENROUTER_REFERER.into(),
             title: OPENROUTER_TITLE.into(),
         }
     }
+    /// Declare that the configured model supports image input.
+    #[must_use]
+    pub fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = vision;
+        self
+    }
+
     /// Attach the caller's bearer token.
     #[must_use]
     pub fn with_api_key(mut self, key: String) -> Self {
@@ -99,7 +108,7 @@ impl OpenRouterBackend {
         self
     }
     async fn send(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
-        let body = build_request_body(&self.model, self.think, req);
+        let body = build_request_body(&self.model, self.think, self.vision, req);
         let mut request = self
             .client
             .post(format!(
@@ -160,6 +169,9 @@ impl OpenRouterBackend {
 
 #[async_trait]
 impl ModelBackend for OpenRouterBackend {
+    fn accepts_images(&self) -> bool {
+        self.vision
+    }
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
         self.send(req)
             .await
@@ -201,6 +213,7 @@ fn reasoning(think: ThinkLevel) -> Value {
 fn build_request_body<'a>(
     model: &'a str,
     think: Option<ThinkLevel>,
+    vision: bool,
     req: &TurnRequest<'_>,
 ) -> RequestBody<'a> {
     let mut messages = Vec::new();
@@ -211,11 +224,33 @@ fn build_request_body<'a>(
         match message {
             Message::User { content } => {
                 let mut texts = Vec::new();
+                let mut attachments = Vec::new();
                 for block in content {
                     match block {
                         UserBlock::Text(text) => texts.push(text.as_str()),
-                        UserBlock::ToolResult { call_id, content, is_error } => messages.push(json!({"role":"tool","tool_call_id":call_id,"content":if *is_error {format!("ERROR: {content}")} else {content.clone()}})),
+                        UserBlock::ToolResult {
+                            call_id,
+                            content,
+                            is_error,
+                            images,
+                        } => {
+                            let mut text = if *is_error {
+                                format!("ERROR: {content}")
+                            } else {
+                                content.clone()
+                            };
+                            text.push_str(&crate::model::image_delivery_note(images, vision));
+                            messages
+                                .push(json!({"role":"tool","tool_call_id":call_id,"content":text}));
+                            if vision && !images.is_empty() {
+                                attachments.push(json!({"type":"text","text":format!("Image(s) returned by tool call {call_id}:")}));
+                                attachments.extend(images.iter().map(|image| json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image.media_type,image.data)}})));
+                            }
+                        }
                     }
+                }
+                if !attachments.is_empty() {
+                    messages.push(json!({"role":"user","content":attachments}));
                 }
                 let text = texts.join("\n\n");
                 if !text.is_empty() {
@@ -576,11 +611,13 @@ mod tests {
                         call_id: "id:1".into(),
                         content: "ok".into(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     UserBlock::ToolResult {
                         call_id: "id:2".into(),
                         content: "bad".into(),
                         is_error: true,
+                        images: Vec::new(),
                     },
                     UserBlock::Text("two".into()),
                 ],
@@ -663,7 +700,7 @@ mod tests {
                 tools: &[json!({})],
                 params: &p,
             };
-            let value = serde_json::to_value(build_request_body("m", level, &req)).unwrap();
+            let value = serde_json::to_value(build_request_body("m", level, false, &req)).unwrap();
             assert_eq!(value["reasoning"], want);
             if level.is_none() {
                 assert!(value.get("reasoning").is_none());
@@ -689,7 +726,7 @@ mod tests {
             params: &p,
         };
         assert_eq!(
-            serde_json::to_value(build_request_body("m", None, &req)).unwrap()["messages"],
+            serde_json::to_value(build_request_body("m", None, false, &req)).unwrap()["messages"],
             json!([{"role":"assistant","content":""}])
         );
     }
@@ -995,5 +1032,150 @@ mod tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    #[test]
+    fn image_less_full_request_keeps_legacy_bytes() {
+        let messages = vec![Message::User {
+            content: vec![UserBlock::ToolResult {
+                call_id: "c".into(),
+                content: "text".into(),
+                is_error: false,
+                images: vec![],
+            }],
+        }];
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        assert_eq!(
+            serde_json::to_string(&build_request_body("m", None, false, &req)).unwrap(),
+            r#"{"model":"m","messages":[{"content":"text","role":"tool","tool_call_id":"c"}],"stream":false,"max_tokens":123,"usage":{"include":true}}"#
+        );
+    }
+
+    fn history() -> Vec<Message> {
+        vec![
+            Message::Assistant {
+                content: vec![
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "a".into(),
+                        name: "first".into(),
+                        input: serde_json::json!({}),
+                    }),
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "b".into(),
+                        name: "second".into(),
+                        input: serde_json::json!({}),
+                    }),
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "c".into(),
+                        name: "third".into(),
+                        input: serde_json::json!({}),
+                    }),
+                ],
+            },
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "a".into(),
+                        content: "a text".into(),
+                        is_error: false,
+                        images: vec![
+                            crate::model::ToolImage {
+                                media_type: "image/png".into(),
+                                data: "cGF5bG9hZA==".into(),
+                            },
+                            crate::model::ToolImage {
+                                media_type: "image/jpeg".into(),
+                                data: "eA==".into(),
+                            },
+                        ],
+                    },
+                    UserBlock::ToolResult {
+                        call_id: "b".into(),
+                        content: "b text".into(),
+                        is_error: false,
+                        images: vec![],
+                    },
+                    UserBlock::ToolResult {
+                        call_id: "c".into(),
+                        content: "c text".into(),
+                        is_error: false,
+                        images: vec![crate::model::ToolImage {
+                            media_type: "image/gif".into(),
+                            data: "eQ==".into(),
+                        }],
+                    },
+                    UserBlock::Text("question".into()),
+                ],
+            },
+        ]
+    }
+    #[test]
+    fn image_delivery_and_degradation_preserve_tool_message_order() {
+        let messages = history();
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        for vision in [false, true] {
+            let body = build_request_body("m", None, vision, &req);
+            let raw = serde_json::to_string(&body).unwrap();
+            let value = serde_json::to_value(&body).unwrap();
+            let wire = value["messages"].as_array().unwrap();
+            assert_eq!(wire[1]["role"], "tool");
+            assert_eq!(wire[2]["role"], "tool");
+            assert_eq!(wire[3]["role"], "tool");
+            assert_eq!(wire.last().unwrap()["content"], "question");
+            if vision {
+                assert!(
+                    wire[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("\n[2 image(s) returned; attached in the next user message]")
+                );
+
+                assert_eq!(wire.len(), 6);
+                assert_eq!(
+                    wire[4],
+                    serde_json::json!({"role":"user","content":[
+                        {"type":"text","text":"Image(s) returned by tool call a:"},
+                        {"type":"image_url","image_url":{"url":"data:image/png;base64,cGF5bG9hZA=="}},
+                        {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,eA=="}},
+                        {"type":"text","text":"Image(s) returned by tool call c:"},
+                        {"type":"image_url","image_url":{"url":"data:image/gif;base64,eQ=="}}
+                    ]})
+                );
+            } else {
+                assert_eq!(wire.len(), 5);
+                assert!(wire[1]["content"].as_str().unwrap().ends_with("\n[2 image(s) omitted: the configured model is not marked vision-capable; media_type(s): image/png,image/jpeg]"));
+                assert!(!raw.contains("cGF5bG9hZA=="));
+                assert!(!raw.contains("data:"));
+                assert!(!raw.contains("image_url"));
+                assert!(!raw.contains("\"images\""));
+            }
+        }
+        let backend = OpenRouterBackend::new("m", "http://localhost");
+        assert!(!backend.accepts_images());
+        assert!(backend.with_vision(true).accepts_images());
     }
 }

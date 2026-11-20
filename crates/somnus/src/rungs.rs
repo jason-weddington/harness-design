@@ -117,6 +117,7 @@ pub fn loop_input_messages(project_ref: &str, filtered: &LoopInput) -> Vec<Messa
                 call_id: LOOP_INPUT_CALL_ID.to_string(),
                 content: payload,
                 is_error: false,
+                images: Vec::new(),
             }],
         },
     ]
@@ -560,6 +561,7 @@ mod tests {
             call_id,
             content: payload,
             is_error,
+            ..
         } = &content[0]
         else {
             panic!("message 2 must hold one tool result");

@@ -265,6 +265,7 @@ pub struct OllamaBackend {
     model: String,
     base_url: String,
     api_key: Option<String>,
+    vision: bool,
     num_ctx: Option<u32>,
     think: Option<ThinkLevel>,
     keep_alive: Option<KeepAlive>,
@@ -291,10 +292,18 @@ impl OllamaBackend {
             model: model.into(),
             base_url: base_url.into(),
             api_key: None,
+            vision: false,
             num_ctx: None,
             think: None,
             keep_alive: None,
         }
+    }
+
+    /// Declare that the configured model supports image input.
+    #[must_use]
+    pub fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = vision;
+        self
     }
 
     /// Attach a bearer token — enables `Authorization: Bearer <key>` on every
@@ -424,6 +433,9 @@ pub fn derive_max_tokens(
 
 #[async_trait]
 impl ModelBackend for OllamaBackend {
+    fn accepts_images(&self) -> bool {
+        self.vision
+    }
     /// Derived from the pinned `num_ctx` (see [`derive_max_tokens`]) and
     /// clamped at [`MAX_DERIVED_OUTPUT_CAP`] — the per-iteration prompt
     /// approximation is supplied by the loop.
@@ -451,6 +463,7 @@ impl ModelBackend for OllamaBackend {
             self.num_ctx,
             self.think,
             self.keep_alive.as_ref(),
+            self.vision,
             req,
         )?;
 
@@ -909,6 +922,8 @@ struct Options<'a> {
 /// of role-specific optional fields (`thinking`, `tool_name`, `tool_calls`).
 #[derive(Serialize)]
 struct WireMessage<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<Vec<&'a str>>,
     role: &'static str,
     content: String,
     /// Assistant-only echo-back of the reasoning trace. Omitted when empty.
@@ -932,6 +947,7 @@ impl WireMessage<'_> {
             thinking: None,
             tool_name: None,
             tool_calls: None,
+            images: None,
         }
     }
 }
@@ -956,6 +972,7 @@ fn build_request_body<'a>(
     num_ctx: Option<u32>,
     think: Option<ThinkLevel>,
     keep_alive: Option<&'a KeepAlive>,
+    vision: bool,
     req: &'a TurnRequest<'a>,
 ) -> Result<RequestBody<'a>, BackendError> {
     let mut messages: Vec<WireMessage<'a>> = Vec::new();
@@ -970,6 +987,7 @@ fn build_request_body<'a>(
         match message {
             Message::User { content } => {
                 let mut text_parts: Vec<&str> = Vec::new();
+                let mut image_messages = Vec::new();
                 let mut tool_messages: Vec<WireMessage<'a>> = Vec::new();
                 for block in content {
                     match block {
@@ -978,6 +996,7 @@ fn build_request_body<'a>(
                             call_id,
                             content,
                             is_error,
+                            images,
                         } => {
                             // tool_name is RESOLVED by scanning backwards
                             // through this request's own history for the
@@ -992,22 +1011,34 @@ fn build_request_body<'a>(
                                     raw: None,
                                 },
                             )?;
-                            let body = if *is_error {
+                            let mut body = if *is_error {
                                 format!("ERROR: {content}")
                             } else {
                                 content.clone()
                             };
+                            body.push_str(&crate::model::image_delivery_note(images, vision));
+                            if vision && !images.is_empty() {
+                                let mut message = WireMessage::simple(
+                                    "user",
+                                    format!("Image(s) returned by tool `{name}` (call {call_id}):"),
+                                );
+                                message.images =
+                                    Some(images.iter().map(|image| image.data.as_str()).collect());
+                                image_messages.push(message);
+                            }
                             tool_messages.push(WireMessage {
                                 role: "tool",
                                 content: body,
                                 thinking: None,
                                 tool_name: Some(name),
                                 tool_calls: None,
+                                images: None,
                             });
                         }
                     }
                 }
                 messages.extend(tool_messages);
+                messages.extend(image_messages);
                 if !text_parts.is_empty() {
                     messages.push(WireMessage::simple("user", text_parts.join("\n\n")));
                 }
@@ -1045,6 +1076,7 @@ fn build_request_body<'a>(
                         Some(think_parts.join("\n\n"))
                     },
                     tool_name: None,
+                    images: None,
                     tool_calls: if tool_calls.is_empty() {
                         None
                     } else {
@@ -1127,8 +1159,11 @@ fn map_tool(tool: &Value) -> Value {
 /// Deliberately crude — it only has to be a conservative tripwire against the
 /// silent-drop overflow, not an accurate tokenizer.
 fn estimate_prompt_tokens(body: &RequestBody) -> usize {
+    const OLLAMA_IMAGE_TOKEN_ESTIMATE: usize = 1_600;
+    let mut image_tokens = 0;
     let mut chars = 0usize;
     for message in &body.messages {
+        image_tokens += message.images.as_ref().map_or(0, Vec::len) * OLLAMA_IMAGE_TOKEN_ESTIMATE;
         chars += message.content.len();
         if let Some(thinking) = &message.thinking {
             chars += thinking.len();
@@ -1148,7 +1183,7 @@ fn estimate_prompt_tokens(body: &RequestBody) -> usize {
             chars += tool.to_string().len();
         }
     }
-    chars / 4
+    chars / 4 + image_tokens
 }
 
 // ============================================================================
@@ -2065,6 +2100,7 @@ mod tests {
                     call_id: "ollama-call-0".to_string(),
                     content: "boom".to_string(),
                     is_error: true,
+                    images: Vec::new(),
                 }],
             },
         ];
@@ -2103,6 +2139,7 @@ mod tests {
                 call_id: "ollama-call-99".to_string(),
                 content: "orphan".to_string(),
                 is_error: false,
+                images: Vec::new(),
             }],
         }];
         let tools: Vec<Value> = vec![];
@@ -2159,11 +2196,13 @@ mod tests {
                         call_id: "ollama-call-1".to_string(),
                         content: "for second".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     UserBlock::ToolResult {
                         call_id: "ollama-call-0".to_string(),
                         content: "for first".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                 ],
             },
@@ -2214,6 +2253,7 @@ mod tests {
                         call_id: "ollama-call-0".to_string(),
                         content: "contents".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     UserBlock::Text("steered mid-turn".to_string()),
                 ],
@@ -2584,7 +2624,7 @@ mod tests {
             stop_sequences: vec![],
         };
         let req = simple_req(&messages, &tools, &p);
-        let body = build_request_body("m", None, None, None, &req).unwrap();
+        let body = build_request_body("m", None, None, None, false, &req).unwrap();
         assert_eq!(
             serde_json::to_string(&body).unwrap(),
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":1024}}"#
@@ -3353,5 +3393,142 @@ mod tests {
             warning: None,
         };
         assert_eq!(r.source.as_str(), "default");
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    fn history() -> Vec<Message> {
+        vec![
+            Message::Assistant {
+                content: vec![
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "a".into(),
+                        name: "first".into(),
+                        input: serde_json::json!({}),
+                    }),
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "b".into(),
+                        name: "second".into(),
+                        input: serde_json::json!({}),
+                    }),
+                    ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                        id: "c".into(),
+                        name: "third".into(),
+                        input: serde_json::json!({}),
+                    }),
+                ],
+            },
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "a".into(),
+                        content: "a text".into(),
+                        is_error: false,
+                        images: vec![
+                            crate::model::ToolImage {
+                                media_type: "image/png".into(),
+                                data: "cGF5bG9hZA==".into(),
+                            },
+                            crate::model::ToolImage {
+                                media_type: "image/jpeg".into(),
+                                data: "eA==".into(),
+                            },
+                        ],
+                    },
+                    UserBlock::ToolResult {
+                        call_id: "b".into(),
+                        content: "b text".into(),
+                        is_error: false,
+                        images: vec![],
+                    },
+                    UserBlock::ToolResult {
+                        call_id: "c".into(),
+                        content: "c text".into(),
+                        is_error: false,
+                        images: vec![crate::model::ToolImage {
+                            media_type: "image/gif".into(),
+                            data: "eQ==".into(),
+                        }],
+                    },
+                    UserBlock::Text("question".into()),
+                ],
+            },
+        ]
+    }
+    #[test]
+    fn image_delivery_and_degradation_preserve_tool_message_order() {
+        let messages = history();
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        for vision in [false, true] {
+            let body = build_request_body("m", None, None, None, vision, &req).unwrap();
+            let raw = serde_json::to_string(&body).unwrap();
+            let value = serde_json::to_value(&body).unwrap();
+            let wire = value["messages"].as_array().unwrap();
+            assert_eq!(wire[1]["role"], "tool");
+            assert_eq!(wire[2]["role"], "tool");
+            assert_eq!(wire[3]["role"], "tool");
+            assert_eq!(wire.last().unwrap()["content"], "question");
+            if vision {
+                assert!(
+                    wire[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("\n[2 image(s) returned; attached in the next user message]")
+                );
+
+                assert_eq!(wire.len(), 7);
+                assert_eq!(
+                    wire[4],
+                    serde_json::json!({"role":"user","content":"Image(s) returned by tool `first` (call a):","images":["cGF5bG9hZA==","eA=="]})
+                );
+                assert_eq!(
+                    wire[5],
+                    serde_json::json!({"role":"user","content":"Image(s) returned by tool `third` (call c):","images":["eQ=="]})
+                );
+            } else {
+                assert_eq!(wire.len(), 5);
+                assert!(wire[1]["content"].as_str().unwrap().ends_with("\n[2 image(s) omitted: the configured model is not marked vision-capable; media_type(s): image/png,image/jpeg]"));
+                assert!(!raw.contains("cGF5bG9hZA=="));
+                assert!(!raw.contains("data:"));
+                assert!(!raw.contains("image_url"));
+                assert!(!raw.contains("\"images\""));
+            }
+        }
+        let backend = OllamaBackend::new("m", "http://localhost");
+        assert!(!backend.accepts_images());
+        assert!(backend.with_vision(true).accepts_images());
+    }
+
+    #[test]
+    fn image_token_estimate_counts_images_without_base64_length() {
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &[],
+            tools: &[],
+            params: &params,
+        };
+        let mut body = build_request_body("m", None, None, None, true, &req).unwrap();
+        let mut message = WireMessage::simple("user", "x".repeat(4096));
+        message.images = Some(vec!["arbitrary payload"]);
+        body.messages.push(message);
+        assert_eq!(estimate_prompt_tokens(&body), 4096 / 4 + 1600);
     }
 }

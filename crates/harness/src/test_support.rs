@@ -72,9 +72,17 @@ pub struct MockBackend {
     /// limit, so engine tests arm/disarm the compaction path without a live
     /// daemon.
     context_limit_override: Option<u32>,
+    accepts_images: bool,
 }
 
 impl MockBackend {
+    /// Override whether images are delivered by this scripted backend.
+    #[must_use]
+    pub fn with_accepts_images(mut self, accepts: bool) -> Self {
+        self.accepts_images = accepts;
+        self
+    }
+
     /// Build a backend from an explicit sequence of per-turn outcomes
     /// (`Ok(turn)` or `Err(backend_error)`), consumed front-to-back.
     pub fn new(script: Vec<Result<AssistantTurn, BackendError>>) -> Self {
@@ -89,6 +97,7 @@ impl MockBackend {
             output_cap_calls: Mutex::new(0),
             output_cap_override: None,
             context_limit_override: None,
+            accepts_images: true,
         }
     }
 
@@ -226,6 +235,9 @@ impl MockBackend {
 
 #[async_trait]
 impl ModelBackend for MockBackend {
+    fn accepts_images(&self) -> bool {
+        self.accepts_images
+    }
     fn output_cap(&self, prompt_tokens: Option<u32>) -> OutputCapResolution {
         *self
             .output_cap_calls
@@ -342,6 +354,13 @@ impl ChangeObserver for StubChangeObserver {
             })
     }
 }
+
+/// Valid one-pixel PNG used by image tool tests.
+pub const TEST_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
+    0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
+    39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 #[cfg(test)]
 mod tests {

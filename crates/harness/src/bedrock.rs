@@ -378,19 +378,50 @@ fn map_user_block(b: &UserBlock) -> BedrockContentBlock {
             call_id,
             content,
             is_error,
-        } => BedrockContentBlock::ToolResult(
-            ToolResultBlock::builder()
-                .tool_use_id(call_id.clone())
-                .content(ToolResultContentBlock::Text(content.clone()))
-                .status(if *is_error {
-                    ToolResultStatus::Error
-                } else {
-                    ToolResultStatus::Success
-                })
-                .build()
-                .expect("tool result block requires tool_use_id"),
-        ),
+            images,
+        } => {
+            let mut builder = ToolResultBlock::builder().tool_use_id(call_id.clone());
+            if images.is_empty() || !content.is_empty() {
+                builder = builder.content(ToolResultContentBlock::Text(content.clone()));
+            }
+            for image in images {
+                builder = builder.content(bedrock_image(image));
+            }
+            BedrockContentBlock::ToolResult(
+                builder
+                    .status(if *is_error {
+                        ToolResultStatus::Error
+                    } else {
+                        ToolResultStatus::Success
+                    })
+                    .build()
+                    .expect("tool result block requires tool_use_id"),
+            )
+        }
     }
+}
+
+fn bedrock_image(image: &crate::model::ToolImage) -> ToolResultContentBlock {
+    use aws_sdk_bedrockruntime::types::{ImageBlock, ImageFormat, ImageSource};
+    let format = match image.media_type.as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/webp" => Some(ImageFormat::Webp),
+        _ => None,
+    };
+    if let (Some(format), Ok(bytes)) = (format, aws_smithy_types::base64::decode(&image.data))
+        && let Ok(block) = ImageBlock::builder()
+            .format(format)
+            .source(ImageSource::Bytes(Blob::new(bytes)))
+            .build()
+    {
+        return ToolResultContentBlock::Image(block);
+    }
+    ToolResultContentBlock::Text(format!(
+        "[image omitted: unsupported or undecodable image ({})]",
+        image.media_type
+    ))
 }
 
 /// Map an assistant-lane [`ContentBlock`] to a Bedrock `ContentBlock`.
@@ -1310,11 +1341,13 @@ mod tests {
                         call_id: "c1".to_string(),
                         content: "boom".to_string(),
                         is_error: true,
+                        images: Vec::new(),
                     },
                     UserBlock::ToolResult {
                         call_id: "c2".to_string(),
                         content: "ok".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                 ],
             },
@@ -1985,11 +2018,71 @@ mod tests {
                 call_id: call,
                 content: "12:00".to_string(),
                 is_error: false,
+                images: Vec::new(),
             }],
         });
         backend
             .turn(&request(&messages, &tools, None))
             .await
             .expect("live turn 2 (reasoning echoed) ok");
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn images_decode_to_bedrock_and_degrade_without_payload_text() {
+        for media in crate::model::IMAGE_MEDIA_TYPES {
+            let block = map_user_block(&UserBlock::ToolResult {
+                call_id: "a".into(),
+                content: "text".into(),
+                is_error: false,
+                images: vec![crate::model::ToolImage {
+                    media_type: media.into(),
+                    data: "eA==".into(),
+                }],
+            });
+            let BedrockContentBlock::ToolResult(result) = block else {
+                panic!("tool result")
+            };
+            assert!(
+                matches!(&result.content()[0],ToolResultContentBlock::Text(text) if text=="text")
+            );
+            let ToolResultContentBlock::Image(image) = &result.content()[1] else {
+                panic!("image")
+            };
+            assert!(
+                matches!(image.source(),Some(aws_sdk_bedrockruntime::types::ImageSource::Bytes(bytes)) if bytes.as_ref()==b"x")
+            );
+        }
+        for (media, data) in [("image/bmp", "c2VjcmV0"), ("image/png", "!!!")] {
+            let part = bedrock_image(&crate::model::ToolImage {
+                media_type: media.into(),
+                data: data.into(),
+            });
+            let ToolResultContentBlock::Text(text) = part else {
+                panic!("degradation note")
+            };
+            assert_eq!(
+                text,
+                format!("[image omitted: unsupported or undecodable image ({media})]")
+            );
+            assert!(!text.contains(data));
+        }
+        let block = map_user_block(&UserBlock::ToolResult {
+            call_id: "a".into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![crate::model::ToolImage {
+                media_type: "image/png".into(),
+                data: "eA==".into(),
+            }],
+        });
+        let BedrockContentBlock::ToolResult(result) = block else {
+            panic!("tool result")
+        };
+        assert_eq!(result.content().len(), 1);
     }
 }

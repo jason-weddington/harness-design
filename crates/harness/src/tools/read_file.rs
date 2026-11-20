@@ -30,7 +30,12 @@ use std::borrow::Cow;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use crate::model::ToolImage;
+
 use crate::tool::{Tool, ToolCtx, ToolResult};
+
+/// Maximum accepted image payload size.
+pub const IMAGE_MAX_BYTES: usize = 3_145_728;
 
 /// Stable name the tool is registered and invoked under.
 pub const READ_FILE_TOOL_NAME: &str = "read_file";
@@ -62,7 +67,7 @@ impl Tool for ReadFileTool {
                             absolute offload path advertised by a prior truncated \
                             tool result is also readable here. Optional `offset` \
                             (1-based first line) and `limit` (max lines) slice \
-                            the file line-wise before it is returned.",
+                            the file line-wise before it is returned. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images.",
             "input_schema": read_file_input_schema()
         })
     }
@@ -141,7 +146,7 @@ impl Tool for NumberedReadFileTool {
                             supplied, but never prefixed again here. Optional \
                             `offset` (1-based, the number is the file's \
                             absolute line) and `limit` (max lines) slice the \
-                            file line-wise before numbering.",
+                            file line-wise before numbering. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images.",
             "input_schema": read_file_input_schema()
         })
     }
@@ -189,6 +194,21 @@ fn read_impl(input: Value, ctx: &ToolCtx, numbered: bool) -> ToolResult {
             return ToolResult::error(format!("read_file: cannot read `{path}`: {err}"));
         }
     };
+
+    if let Some(media_type) = image_media_type(&bytes) {
+        let len = bytes.len();
+        if len > IMAGE_MAX_BYTES {
+            return ToolResult::error(format!(
+                "read_file: `{path}` is a {media_type} image of {len} bytes, over the {IMAGE_MAX_BYTES}-byte image cap"
+            ));
+        }
+        return ToolResult::ok(format!("{path}: {media_type} image, {len} bytes")).with_images(
+            vec![ToolImage {
+                media_type: media_type.into(),
+                data: aws_smithy_types::base64::encode(&bytes),
+            }],
+        );
+    }
 
     // Decode as UTF-8, replacing invalid sequences with U+FFFD. `Owned`
     // means at least one replacement happened, so we surface a lossy note
@@ -254,6 +274,20 @@ fn read_impl(input: Value, ctx: &ToolCtx, numbered: bool) -> ToolResult {
     ToolResult::with_detail(summary, detail, ctx)
 }
 
+fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 /// Prefix each of `lines` with its 1-based absolute line number — `skip + 1`
 /// onward — right-aligned to width 6, followed by ONE literal TAB (U+0009)
 /// and the line text without its terminator; join with `"\n"`, no trailing
@@ -283,13 +317,95 @@ fn parse_optional_u64(input: &Value, field: &str) -> Result<Option<u64>, String>
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberedReadFileTool, READ_FILE_TOOL_NAME, ReadFileTool};
+    use super::{
+        IMAGE_MAX_BYTES, NumberedReadFileTool, READ_FILE_TOOL_NAME, ReadFileTool, ToolImage,
+        ToolResult,
+    };
     use crate::tool::{DETAIL_CAP, Tool, ToolCtx};
     use crate::workspace::{DiskOffloadSink, Workspace};
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn image_magic_detection_slicing_and_caps() {
+        use crate::test_support::TEST_PNG;
+        let h = harness();
+        for (name, bytes, media) in [
+            ("picture.txt", TEST_PNG, "image/png"),
+            ("jpeg", &b"\xff\xd8\xff\xe0payload"[..], "image/jpeg"),
+            ("gif", &b"GIF89apayload"[..], "image/gif"),
+            ("gif87", &b"GIF87apayload"[..], "image/gif"),
+            ("webp", &b"RIFF\0\0\0\0WEBPVP8 "[..], "image/webp"),
+        ] {
+            std::fs::write(h.root_path.join(name), bytes).unwrap();
+            let expected = ToolResult::ok(format!("{name}: {media} image, {} bytes", bytes.len()))
+                .with_images(vec![ToolImage {
+                    media_type: media.into(),
+                    data: aws_smithy_types::base64::encode(bytes),
+                }]);
+            for input in [
+                json!({"path":name}),
+                json!({"path":name,"offset":5,"limit":1}),
+                json!({"path":name,"offset":0}),
+            ] {
+                assert_eq!(ReadFileTool.run(input.clone(), &h.ctx).await, expected);
+                assert_eq!(NumberedReadFileTool.run(input, &h.ctx).await, expected);
+            }
+            assert!(
+                ReadFileTool
+                    .run(json!({"path":name,"offset":"bad"}), &h.ctx)
+                    .await
+                    .is_error
+            );
+        }
+        for (name, bytes) in [
+            ("text.png", &b"text\n"[..]),
+            ("short", &b"\x89PN"[..]),
+            ("riff", &b"RIFFabcdefgh"[..]),
+            ("empty", &b""[..]),
+            ("binary", &b"\xff\xff"[..]),
+        ] {
+            std::fs::write(h.root_path.join(name), bytes).unwrap();
+            let result = ReadFileTool.run(json!({"path":name}), &h.ctx).await;
+            assert!(result.images.is_empty());
+            assert_eq!(
+                result.detail.as_deref(),
+                Some(String::from_utf8_lossy(bytes).as_ref())
+            );
+        }
+        let mut bytes = vec![0; IMAGE_MAX_BYTES + 1];
+        bytes[..TEST_PNG.len()].copy_from_slice(TEST_PNG);
+        std::fs::write(h.root_path.join("large"), &bytes).unwrap();
+        let result = ReadFileTool.run(json!({"path":"large"}), &h.ctx).await;
+        assert_eq!(
+            result,
+            ToolResult::error(format!(
+                "read_file: `large` is a image/png image of {} bytes, over the {IMAGE_MAX_BYTES}-byte image cap",
+                bytes.len()
+            ))
+        );
+        bytes.truncate(IMAGE_MAX_BYTES);
+        std::fs::write(h.root_path.join("at-cap"), &bytes).unwrap();
+        assert_eq!(
+            ReadFileTool
+                .run(json!({"path":"at-cap"}), &h.ctx)
+                .await
+                .images
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn both_image_schemas_advertise_cap() {
+        for schema in [ReadFileTool.schema(), NumberedReadFileTool.schema()] {
+            let description = schema["description"].as_str().unwrap();
+            assert!(description.contains("image"));
+            assert!(description.contains("3,145,728"));
+        }
+    }
 
     /// A test harness: a real [`Workspace`] over a tempdir root and offload
     /// directory, plus a real [`DiskOffloadSink`] so oversized reads actually

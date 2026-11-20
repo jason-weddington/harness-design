@@ -332,7 +332,7 @@ enum WireContentBlock<'a> {
     },
     ToolResult {
         tool_use_id: &'a str,
-        content: &'a str,
+        content: ToolResultContent<'a>,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -343,6 +343,49 @@ enum WireContentBlock<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ToolResultContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<ToolResultPart<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolResultPart<'a> {
+    Text { text: &'a str },
+    Image { source: ImageSourceWire<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageSourceWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'a str,
+    data: &'a str,
+}
+
+fn tool_result_content<'a>(
+    content: &'a str,
+    images: &'a [crate::model::ToolImage],
+) -> ToolResultContent<'a> {
+    if images.is_empty() {
+        return ToolResultContent::Text(content);
+    }
+    let mut blocks = Vec::new();
+    if !content.is_empty() {
+        blocks.push(ToolResultPart::Text { text: content });
+    }
+    blocks.extend(images.iter().map(|image| ToolResultPart::Image {
+        source: ImageSourceWire {
+            kind: "base64",
+            media_type: &image.media_type,
+            data: &image.data,
+        },
+    }));
+    ToolResultContent::Blocks(blocks)
 }
 
 impl WireContentBlock<'_> {
@@ -453,9 +496,10 @@ fn map_message(m: &Message) -> WireMessage<'_> {
                         call_id,
                         content,
                         is_error,
+                        images,
                     } => WireContentBlock::ToolResult {
                         tool_use_id: call_id,
-                        content,
+                        content: tool_result_content(content, images),
                         is_error: *is_error,
                         cache_control: None,
                     },
@@ -1190,6 +1234,7 @@ mod tests {
                         call_id: "toolu_prev".to_string(),
                         content: "ok".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                 ],
             },
@@ -1368,6 +1413,7 @@ mod tests {
                     call_id: "somnus-loop-input-1".to_string(),
                     content: "THE-STABLE-PAYLOAD".to_string(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             },
             Message::User {
@@ -2382,6 +2428,80 @@ mod tests {
             Some(
                 json!({"cache_miss_reason":{"type":"invented_kind","cache_missed_input_tokens":5}})
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    #[test]
+    fn image_less_full_request_keeps_legacy_bytes() {
+        let messages = vec![Message::User {
+            content: vec![UserBlock::ToolResult {
+                call_id: "c".into(),
+                content: "text".into(),
+                is_error: false,
+                images: vec![],
+            }],
+        }];
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        assert_eq!(
+            serde_json::to_string(&build_request_body("m", &req, None)).unwrap(),
+            r#"{"model":"m","max_tokens":123,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"text","is_error":false,"cache_control":{"type":"ephemeral"}}]}],"diagnostics":{"previous_message_id":null}}"#
+        );
+    }
+
+    #[test]
+    fn image_result_parts_and_cache_control_keep_order() {
+        let images = vec![
+            crate::model::ToolImage {
+                media_type: "image/png".into(),
+                data: "eA==".into(),
+            },
+            crate::model::ToolImage {
+                media_type: "image/jpeg".into(),
+                data: "eQ==".into(),
+            },
+        ];
+        let mut a = WireContentBlock::ToolResult {
+            tool_use_id: "a",
+            content: tool_result_content("text", &images),
+            is_error: false,
+            cache_control: None,
+        };
+        let b = WireContentBlock::ToolResult {
+            tool_use_id: "b",
+            content: tool_result_content("plain", &[]),
+            is_error: false,
+            cache_control: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&[&a, &b]).unwrap(),
+            r#"[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"text"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"eQ=="}}],"is_error":false},{"type":"tool_result","tool_use_id":"b","content":"plain","is_error":false}]"#
+        );
+        a.set_cache_breakpoint();
+        assert_eq!(
+            serde_json::to_value(a).unwrap()["cache_control"],
+            serde_json::json!({"type":"ephemeral"})
+        );
+        assert_eq!(
+            serde_json::to_value(tool_result_content("", &images))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
     }
 }

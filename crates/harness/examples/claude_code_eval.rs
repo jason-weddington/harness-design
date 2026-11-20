@@ -530,6 +530,7 @@ async fn main() {
                 highest_compaction_tier: 0,
                 compaction_tokens_reclaimed: 0,
                 tool_results_elided: 0,
+                tool_images_dropped: 0,
                 compaction_elided_rereads: 0,
                 compaction_repeated_calls: 0,
                 compaction_orphan_tool_results: 0,

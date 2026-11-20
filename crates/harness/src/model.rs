@@ -107,8 +107,22 @@ pub enum UserBlock {
         call_id: String,
         content: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolImage>,
     },
 }
+
+/// A base64-encoded image attachment, without a data URL prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImage {
+    /// Supported image MIME type.
+    pub media_type: String,
+    /// Standard padded base64 image bytes.
+    pub data: String,
+}
+
+/// Image formats understood by the harness.
+pub const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 // ===== Message ========================================================
 
@@ -648,6 +662,11 @@ pub struct OutputCapResolution {
 /// [`crate::tool::Tool`]).
 #[async_trait]
 pub trait ModelBackend: Send + Sync {
+    /// Whether this backend delivers image attachments to the model.
+    fn accepts_images(&self) -> bool {
+        true
+    }
+
     /// Execute one model turn against `req`. The backend is responsible for
     /// every wire-format translation; the loop only sees the normalized
     /// types defined in this module.
@@ -851,11 +870,13 @@ mod tests {
             call_id: "call-1".to_string(),
             content: "ok: 3 lines".to_string(),
             is_error: false,
+            images: Vec::new(),
         });
         round_trip(&UserBlock::ToolResult {
             call_id: "call-1".to_string(),
             content: "file not found".to_string(),
             is_error: true,
+            images: Vec::new(),
         });
     }
 
@@ -868,6 +889,7 @@ mod tests {
                     call_id: "c1".to_string(),
                     content: "ok".to_string(),
                     is_error: false,
+                    images: Vec::new(),
                 },
             ],
         };
@@ -1377,5 +1399,59 @@ mod pricing_tests {
             reasoning_tokens: None,
         };
         assert_eq!(prices.cost_micros(&bare), 3_000_000);
+    }
+}
+
+/// Provider fallback text never embeds image payloads.
+pub(crate) fn image_delivery_note(images: &[ToolImage], vision: bool) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let n = images.len();
+    if vision {
+        format!("\n[{n} image(s) returned; attached in the next user message]")
+    } else {
+        let types = images
+            .iter()
+            .map(|image| image.media_type.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "\n[{n} image(s) omitted: the configured model is not marked vision-capable; media_type(s): {types}]"
+        )
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_serde_preserves_legacy_bytes_and_message_compatibility() {
+        let legacy = r#"{"ToolResult":{"call_id":"c1","content":"x","is_error":false}}"#;
+        let mut block = UserBlock::ToolResult {
+            call_id: "c1".into(),
+            content: "x".into(),
+            is_error: false,
+            images: vec![],
+        };
+        assert_eq!(serde_json::to_string(&block).unwrap(), legacy);
+        assert_eq!(serde_json::from_str::<UserBlock>(legacy).unwrap(), block);
+        let message: Message = serde_json::from_str(r#"{"User":{"content":[{"ToolResult":{"call_id":"c","content":"t","is_error":false}}]}}"#).unwrap();
+        assert!(
+            matches!(&message, Message::User {content} if matches!(&content[0],UserBlock::ToolResult {images,..} if images.is_empty()))
+        );
+        if let UserBlock::ToolResult { images, .. } = &mut block {
+            images.push(ToolImage {
+                media_type: "image/png".into(),
+                data: "eA==".into(),
+            });
+        }
+        let json = serde_json::to_string(&block).unwrap();
+        assert_eq!(
+            json,
+            r#"{"ToolResult":{"call_id":"c1","content":"x","is_error":false,"images":[{"media_type":"image/png","data":"eA=="}]}}"#
+        );
+        assert_eq!(serde_json::from_str::<UserBlock>(&json).unwrap(), block);
     }
 }

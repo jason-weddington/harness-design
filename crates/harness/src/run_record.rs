@@ -911,6 +911,7 @@ mod tests {
                     call_id: "c1".to_string(),
                     content: "fn add(a: i32, b: i32) -> i32 { a + b }".to_string(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             },
         ]
@@ -945,6 +946,24 @@ mod tests {
     }
 
     // ---- round-trip tests ----
+
+    #[test]
+    fn round_trip_run_record_with_images() {
+        let mut record = sample_run_record();
+        round_trip(&record);
+        record.messages.push(Message::User {
+            content: vec![UserBlock::ToolResult {
+                call_id: "image-call".into(),
+                content: "image".into(),
+                is_error: false,
+                images: vec![crate::model::ToolImage {
+                    media_type: "image/png".into(),
+                    data: "eA==".into(),
+                }],
+            }],
+        });
+        round_trip(&record);
+    }
 
     #[test]
     fn round_trip_run_record() {

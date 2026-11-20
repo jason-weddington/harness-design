@@ -525,6 +525,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_image_attachments_round_trip() {
+        let store = SqliteRunStore::open_in_memory().unwrap();
+        let mut record = sample_record("image-run");
+        record.messages.push(crate::model::Message::User {
+            content: vec![crate::model::UserBlock::ToolResult {
+                call_id: "image-call".into(),
+                content: "image".into(),
+                is_error: false,
+                images: vec![crate::model::ToolImage {
+                    media_type: "image/png".into(),
+                    data: "eA==".into(),
+                }],
+            }],
+        });
+        store.checkpoint("image-run", &record).await.unwrap();
+        assert_eq!(store.load("image-run").await.unwrap().unwrap(), record);
+    }
+
+    #[tokio::test]
     async fn checkpoint_then_load_round_trips() {
         let store = SqliteRunStore::open_in_memory().expect("open");
         let r = sample_record("run-a");

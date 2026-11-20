@@ -139,9 +139,19 @@ pub struct ToolResult {
     pub offload_path: Option<PathBuf>,
     /// Whether this result represents a (steering) error rather than success.
     pub is_error: bool,
+    /// Image attachments, separate from text and offloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::model::ToolImage>,
 }
 
 impl ToolResult {
+    /// Attach images to this result.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<crate::model::ToolImage>) -> Self {
+        self.images = images;
+        self
+    }
+
     /// A successful result with just a summary.
     pub fn ok(summary: impl Into<String>) -> Self {
         Self {
@@ -149,6 +159,7 @@ impl ToolResult {
             detail: None,
             offload_path: None,
             is_error: false,
+            images: Vec::new(),
         }
     }
 
@@ -160,6 +171,7 @@ impl ToolResult {
             detail: None,
             offload_path: None,
             is_error: true,
+            images: Vec::new(),
         }
     }
 
@@ -184,6 +196,7 @@ impl ToolResult {
                 detail: Some(detail),
                 offload_path: None,
                 is_error: false,
+                images: Vec::new(),
             };
         }
 
@@ -198,6 +211,7 @@ impl ToolResult {
             detail: Some(marked),
             offload_path: Some(offload_path),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }
@@ -485,5 +499,32 @@ mod tests {
             echo.schema()["input_schema"]["type"] == "object",
             "echo schema must advertise an object input",
         );
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_less_result_has_no_images_key() {
+        for result in [
+            ToolResult::ok("ok"),
+            ToolResult::error("bad"),
+            ToolResult::with_detail("ok", "detail", &ToolCtx::stub()),
+        ] {
+            assert!(
+                serde_json::to_value(&result)
+                    .unwrap()
+                    .get("images")
+                    .is_none()
+            );
+        }
+        let result = ToolResult::ok("ok").with_images(vec![crate::model::ToolImage {
+            media_type: "image/png".into(),
+            data: "eA==".into(),
+        }]);
+        let json = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<ToolResult>(&json).unwrap(), result);
     }
 }
