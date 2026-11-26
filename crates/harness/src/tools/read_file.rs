@@ -1,3 +1,5 @@
+//! PDFs over the native document cap still succeed with extracted text; unlike
+//! over-cap images they have a provider-independent fallback.
 //! `read_file` — read a workspace-relative file's raw contents.
 //!
 //! In **build mode**, [`ReadFileTool`] returns content **without**
@@ -67,7 +69,7 @@ impl Tool for ReadFileTool {
                             absolute offload path advertised by a prior truncated \
                             tool result is also readable here. Optional `offset` \
                             (1-based first line) and `limit` (max lines) slice \
-                            the file line-wise before it is returned. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images.",
+                            the file line-wise before it is returned. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images. PDFs detected by `%PDF-` return extracted text and a document attachment up to 4,194,304 bytes; offset/limit are ignored for PDFs.",
             "input_schema": read_file_input_schema()
         })
     }
@@ -146,7 +148,7 @@ impl Tool for NumberedReadFileTool {
                             supplied, but never prefixed again here. Optional \
                             `offset` (1-based, the number is the file's \
                             absolute line) and `limit` (max lines) slice the \
-                            file line-wise before numbering. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images.",
+                            file line-wise before numbering. PNG, JPEG, GIF and WebP files (detected by content, not extension) are returned as an image attachment, up to 3,145,728 bytes; offset/limit are ignored for images. PDFs detected by `%PDF-` return extracted text and a document attachment up to 4,194,304 bytes; offset/limit are ignored for PDFs.",
             "input_schema": read_file_input_schema()
         })
     }
@@ -208,6 +210,10 @@ fn read_impl(input: Value, ctx: &ToolCtx, numbered: bool) -> ToolResult {
                 data: aws_smithy_types::base64::encode(&bytes),
             }],
         );
+    }
+
+    if let Some(media_type) = document_media_type(&bytes) {
+        return read_document(path, media_type, &bytes, ctx);
     }
 
     // Decode as UTF-8, replacing invalid sequences with U+FFFD. `Owned`
@@ -315,11 +321,62 @@ fn parse_optional_u64(input: &Value, field: &str) -> Result<Option<u64>, String>
     }
 }
 
+/// Maximum PDF size delivered as a native document attachment.
+pub const DOCUMENT_MAX_BYTES: usize = 4_194_304;
+fn document_media_type(bytes: &[u8]) -> Option<&'static str> {
+    bytes.starts_with(b"%PDF-").then_some("application/pdf")
+}
+
+fn read_document(path: &str, media_type: &str, bytes: &[u8], ctx: &ToolCtx) -> ToolResult {
+    use std::fmt::Write;
+    let len = bytes.len();
+    let mut summary = format!("{path}: {media_type} document, {len} bytes");
+    let mut text = String::new();
+    match super::pdf_text::extract_text(bytes) {
+        Ok(extraction) if extraction.text.is_empty() => {
+            summary.push_str("; no extractable text layer (the PDF may be scanned images)");
+        }
+        Ok(extraction) => {
+            let _ = write!(
+                summary,
+                ", {} chars of extracted text",
+                extraction.text.chars().count()
+            );
+            if extraction.truncated {
+                summary
+                    .push_str(" (capped at 200000 chars; the extract is not the whole document)");
+            }
+            text = extraction.text;
+        }
+        Err(reason) => {
+            let _ = write!(summary, "; text extraction failed: {reason}");
+        }
+    }
+    if len > DOCUMENT_MAX_BYTES {
+        summary.push_str(
+            "; over the 4194304-byte document cap, so only the extracted text was returned",
+        );
+    }
+    let result = if text.is_empty() {
+        ToolResult::ok(summary)
+    } else {
+        ToolResult::with_detail(summary, text, ctx)
+    };
+    if len <= DOCUMENT_MAX_BYTES {
+        result.with_documents(vec![crate::model::ToolDocument {
+            media_type: media_type.into(),
+            data: aws_smithy_types::base64::encode(bytes),
+        }])
+    } else {
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_MAX_BYTES, NumberedReadFileTool, READ_FILE_TOOL_NAME, ReadFileTool, ToolImage,
-        ToolResult,
+        DOCUMENT_MAX_BYTES, IMAGE_MAX_BYTES, NumberedReadFileTool, READ_FILE_TOOL_NAME,
+        ReadFileTool, ToolImage, ToolResult, document_media_type,
     };
     use crate::tool::{DETAIL_CAP, Tool, ToolCtx};
     use crate::workspace::{DiskOffloadSink, Workspace};
@@ -407,6 +464,82 @@ mod tests {
         }
     }
 
+    use crate::test_support::{minimal_pdf, minimal_pdf_sized};
+    #[tokio::test]
+    async fn pdf_detection_variants_and_slices_share_extracted_text() {
+        let h = harness();
+        let bytes = minimal_pdf("Hello PDF (escaped) \\ text");
+        std::fs::write(h.root_path.join("document.bin"), &bytes).unwrap();
+        let first = ReadFileTool
+            .run(json!({"path":"document.bin"}), &h.ctx)
+            .await;
+        assert!(!first.is_error);
+        assert!(first.summary.contains("application/pdf document"));
+        assert!(first.summary.contains(&bytes.len().to_string()));
+        assert!(first.detail.as_ref().unwrap().contains("Hello PDF"));
+        assert!(!first.detail.as_ref().unwrap().contains('\u{fffd}'));
+        for input in [
+            json!({"path":"document.bin"}),
+            json!({"path":"document.bin","offset":2,"limit":1}),
+        ] {
+            assert_eq!(ReadFileTool.run(input.clone(), &h.ctx).await, first);
+            assert_eq!(NumberedReadFileTool.run(input, &h.ctx).await, first);
+        }
+        for schema in [ReadFileTool.schema(), NumberedReadFileTool.schema()] {
+            let description = schema["description"].as_str().unwrap();
+            assert!(description.contains("%PDF-"));
+            assert!(description.contains("4,194,304"));
+        }
+        assert_eq!(document_media_type(b"%PDF-1.4"), Some("application/pdf"));
+        assert_eq!(document_media_type(b"hello.pdf"), None);
+    }
+
+    #[tokio::test]
+    async fn pdf_native_cap_boundary_preserves_text_fallback() {
+        let h = harness();
+        for len in [DOCUMENT_MAX_BYTES, DOCUMENT_MAX_BYTES + 1] {
+            let bytes = minimal_pdf_sized("Hello PDF", len);
+            assert_eq!(bytes.len(), len);
+            std::fs::write(h.root_path.join("doc.pdf"), &bytes).unwrap();
+            let result = ReadFileTool.run(json!({"path":"doc.pdf"}), &h.ctx).await;
+            assert!(!result.is_error);
+            assert!(result.detail.unwrap().contains("Hello PDF"));
+            if len == DOCUMENT_MAX_BYTES {
+                assert_eq!(
+                    result.documents,
+                    vec![crate::model::ToolDocument {
+                        media_type: "application/pdf".into(),
+                        data: aws_smithy_types::base64::encode(&bytes)
+                    }]
+                );
+            } else {
+                assert!(result.documents.is_empty());
+                assert!(result.summary.contains("4194304-byte document cap"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_empty_failed_and_truncated_extractions_are_explicit() {
+        let h = harness();
+        for (bytes, note) in [
+            (minimal_pdf(""), "no extractable text layer"),
+            (b"%PDF-broken".to_vec(), "text extraction failed:"),
+        ] {
+            std::fs::write(h.root_path.join("doc.pdf"), &bytes).unwrap();
+            let result = ReadFileTool.run(json!({"path":"doc.pdf"}), &h.ctx).await;
+            assert!(!result.is_error);
+            assert!(result.detail.is_none());
+            assert_eq!(result.documents.len(), 1);
+            assert!(result.summary.contains(note));
+            assert!(result.summary.len() < 300);
+        }
+        let text = "a".repeat(crate::tools::pdf_text::PDF_TEXT_MAX_CHARS + 1);
+        std::fs::write(h.root_path.join("doc.pdf"), minimal_pdf(&text)).unwrap();
+        let result = ReadFileTool.run(json!({"path":"doc.pdf"}), &h.ctx).await;
+        assert!(result.summary.contains("capped at 200000 chars"));
+        assert!(result.offload_path.is_some());
+    }
     /// A test harness: a real [`Workspace`] over a tempdir root and offload
     /// directory, plus a real [`DiskOffloadSink`] so oversized reads actually
     /// end up on disk and can be re-read.

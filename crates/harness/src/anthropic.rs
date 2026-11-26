@@ -167,6 +167,10 @@ pub fn output_cap_for_model(model: &str) -> Option<u32> {
 
 #[async_trait]
 impl ModelBackend for AnthropicBackend {
+    fn accepts_documents(&self) -> bool {
+        true
+    }
+
     /// The published per-model table (see [`output_cap_for_model`]) — the
     /// prompt size plays no part in a provider-published limit.
     fn output_cap(&self, _prompt_tokens: Option<u32>) -> crate::model::OutputCapResolution {
@@ -357,6 +361,7 @@ enum ToolResultContent<'a> {
 enum ToolResultPart<'a> {
     Text { text: &'a str },
     Image { source: ImageSourceWire<'a> },
+    Document { source: ImageSourceWire<'a> },
 }
 
 #[derive(Serialize)]
@@ -370,8 +375,9 @@ struct ImageSourceWire<'a> {
 fn tool_result_content<'a>(
     content: &'a str,
     images: &'a [crate::model::ToolImage],
+    documents: &'a [crate::model::ToolDocument],
 ) -> ToolResultContent<'a> {
-    if images.is_empty() {
+    if images.is_empty() && documents.is_empty() {
         return ToolResultContent::Text(content);
     }
     let mut blocks = Vec::new();
@@ -383,6 +389,13 @@ fn tool_result_content<'a>(
             kind: "base64",
             media_type: &image.media_type,
             data: &image.data,
+        },
+    }));
+    blocks.extend(documents.iter().map(|doc| ToolResultPart::Document {
+        source: ImageSourceWire {
+            kind: "base64",
+            media_type: &doc.media_type,
+            data: &doc.data,
         },
     }));
     ToolResultContent::Blocks(blocks)
@@ -497,9 +510,10 @@ fn map_message(m: &Message) -> WireMessage<'_> {
                         content,
                         is_error,
                         images,
+                        documents,
                     } => WireContentBlock::ToolResult {
                         tool_use_id: call_id,
-                        content: tool_result_content(content, images),
+                        content: tool_result_content(content, images, documents),
                         is_error: *is_error,
                         cache_control: None,
                     },
@@ -1231,6 +1245,7 @@ mod tests {
                 content: vec![
                     UserBlock::Text("hello".to_string()),
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "toolu_prev".to_string(),
                         content: "ok".to_string(),
                         is_error: false,
@@ -1410,6 +1425,7 @@ mod tests {
             },
             Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: "somnus-loop-input-1".to_string(),
                     content: "THE-STABLE-PAYLOAD".to_string(),
                     is_error: false,
@@ -2439,6 +2455,7 @@ mod image_tests {
     fn image_less_full_request_keeps_legacy_bytes() {
         let messages = vec![Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "c".into(),
                 content: "text".into(),
                 is_error: false,
@@ -2476,13 +2493,13 @@ mod image_tests {
         ];
         let mut a = WireContentBlock::ToolResult {
             tool_use_id: "a",
-            content: tool_result_content("text", &images),
+            content: tool_result_content("text", &images, &[]),
             is_error: false,
             cache_control: None,
         };
         let b = WireContentBlock::ToolResult {
             tool_use_id: "b",
-            content: tool_result_content("plain", &[]),
+            content: tool_result_content("plain", &[], &[]),
             is_error: false,
             cache_control: None,
         };
@@ -2496,12 +2513,46 @@ mod image_tests {
             serde_json::json!({"type":"ephemeral"})
         );
         assert_eq!(
-            serde_json::to_value(tool_result_content("", &images))
+            serde_json::to_value(tool_result_content("", &images, &[]))
                 .unwrap()
                 .as_array()
                 .unwrap()
                 .len(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn document_parts_preserve_order_and_omit_empty_text() {
+        let images = vec![
+            crate::model::ToolImage {
+                media_type: "image/png".into(),
+                data: "eA==".into(),
+            },
+            crate::model::ToolImage {
+                media_type: "image/jpeg".into(),
+                data: "eQ==".into(),
+            },
+        ];
+        let documents = vec![crate::model::ToolDocument {
+            media_type: "application/pdf".into(),
+            data: "eg==".into(),
+        }];
+        assert_eq!(
+            serde_json::to_string(&tool_result_content("text", &images, &documents)).unwrap(),
+            r#"[{"type":"text","text":"text"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"eQ=="}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"eg=="}}]"#
+        );
+        let value = serde_json::to_value(tool_result_content("", &[], &documents)).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["type"], "document");
+        assert_eq!(
+            serde_json::to_string(&tool_result_content("plain", &[], &[])).unwrap(),
+            "\"plain\""
+        );
+        assert!(AnthropicBackend::new("claude-haiku-4-5", "k").accepts_documents());
     }
 }

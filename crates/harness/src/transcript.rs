@@ -1,3 +1,11 @@
+//! Document attachment additions keep `TRANSCRIPT_VERSION` at 6 and leave
+//! `EVENT_KINDS` unchanged: additive keys only. `tool_result.documents` holds
+//! `[{media_type, base64_chars}]`, never document bytes. `model_request.documents`
+//! holds `{count, base64_chars, delivered}`, where delivery is the backend's
+//! `accepts_documents()` flag. Compaction elisions include `documents_dropped`
+//! only when greater than zero. The seven contract violation kinds include
+//! `error_result_with_documents` and `invalid_tool_document`.
+//!
 //! Opt-in full run transcript: a JSONL sink recording every model
 //! request/turn, tool call, and tool result for one [`crate::engine::run`] /
 //! [`crate::engine::run_persisted`] / [`crate::engine::resume`] invocation.
@@ -241,7 +249,7 @@
 //!   carries), `tier` (1 = reasoning tail-truncated only,
 //!   2 = at least one tool-result payload elided), `elided` (an array of
 //!   `{call_id, tool_name, offload_path}` — one entry per elided result, in
-//!   history order, with `images_dropped` only when its count is greater than
+//!   history order, with `images_dropped` and `documents_dropped` only when their counts are greater than
 //!   zero; image bytes are discarded, and only text is offloaded),
 //!   `orphan_tool_results`, `orphan_tool_calls` (runtime
 //!   tripwires, 0 expected), `reasoning_blocks_truncated`,
@@ -346,7 +354,7 @@
 //!   through [`crate::tool::ToolRegistry::invoke`], `null` for finish-routed
 //!   calls), `duration_ms`, `images` (`[{media_type, base64_chars}]`, present
 //!   only when non-empty; metadata only, never the base64 data). Attachments
-//!   are not reconstructible: transcript readers set `images: []`. ONLY for
+//!   and documents are not reconstructible: readers set both attachment lists empty. ONLY for
 //!   a call routed through the harness's
 //!   finish-acceptance path does it ALSO carry `finish_accepted`,
 //!   `finish_verification` (the [`crate::exec::CheckReport`], or `null` when
@@ -623,8 +631,8 @@
 //! 1. Start from `run_start.messages`.
 //! 2. On `model_response`, push `Message::Assistant { content }`.
 //! 3. On `tool_result`, append a `UserBlock::ToolResult { call_id, content,
-//!    is_error, images: Vec::new() }` to a pending batch. Images are not
-//!    reconstructible: only metadata is logged, and readers set `images: []`.
+//!    is_error, images: Vec::new(), documents: Vec::new() }` to a pending batch. Images and documents are not
+//!    reconstructible: only metadata is logged, and readers set both lists empty.
 //! 4. On `harness_message` with `placement == "appended_to_tool_results"`,
 //!    append a `UserBlock::Text(text)` to that same pending batch.
 //! 5. On `harness_message` with `placement == "new_user_message"`, first flush

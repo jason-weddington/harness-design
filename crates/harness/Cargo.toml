@@ -22,6 +22,7 @@ aws-smithy-http-client.workspace = true
 aws-smithy-runtime-api.workspace = true
 aws-smithy-types.workspace = true
 jsonschema.workspace = true
+pdf-text-extract.workspace = true
 reqwest = { workspace = true }
 rusqlite.workspace = true
 rustix.workspace = true

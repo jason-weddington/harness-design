@@ -524,12 +524,34 @@ mod tests {
         assert!(loaded.is_none());
     }
 
+    // Additive documents keep the stored schema version unchanged.
+    #[tokio::test]
+    async fn checkpoint_document_attachments_round_trip() {
+        let store = SqliteRunStore::open_in_memory().unwrap();
+        let mut record = sample_record("document-run");
+        record.messages.push(crate::model::Message::User {
+            content: vec![crate::model::UserBlock::ToolResult {
+                images: Vec::new(),
+                call_id: "document-call".into(),
+                content: "image".into(),
+                is_error: false,
+                documents: vec![crate::model::ToolDocument {
+                    media_type: "application/pdf".into(),
+                    data: "eA==".into(),
+                }],
+            }],
+        });
+        store.checkpoint("document-run", &record).await.unwrap();
+        assert_eq!(store.load("document-run").await.unwrap().unwrap(), record);
+    }
+
     #[tokio::test]
     async fn checkpoint_image_attachments_round_trip() {
         let store = SqliteRunStore::open_in_memory().unwrap();
         let mut record = sample_record("image-run");
         record.messages.push(crate::model::Message::User {
             content: vec![crate::model::UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "image-call".into(),
                 content: "image".into(),
                 is_error: false,

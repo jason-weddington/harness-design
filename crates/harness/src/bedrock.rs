@@ -240,6 +240,10 @@ pub fn output_cap_for_model(canonical: &str) -> Option<u32> {
 
 #[async_trait]
 impl ModelBackend for BedrockBackend {
+    fn accepts_documents(&self) -> bool {
+        true
+    }
+
     /// The published per-model table (see [`output_cap_for_model`]) — a
     /// provider-published limit does not depend on the prompt size.
     fn output_cap(&self, _prompt_tokens: Option<u32>) -> crate::model::OutputCapResolution {
@@ -379,13 +383,17 @@ fn map_user_block(b: &UserBlock) -> BedrockContentBlock {
             content,
             is_error,
             images,
+            documents,
         } => {
             let mut builder = ToolResultBlock::builder().tool_use_id(call_id.clone());
-            if images.is_empty() || !content.is_empty() {
+            if (images.is_empty() && documents.is_empty()) || !content.is_empty() {
                 builder = builder.content(ToolResultContentBlock::Text(content.clone()));
             }
             for image in images {
                 builder = builder.content(bedrock_image(image));
+            }
+            for document in documents {
+                builder = builder.content(bedrock_document(document));
             }
             BedrockContentBlock::ToolResult(
                 builder
@@ -1338,12 +1346,14 @@ mod tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c1".to_string(),
                         content: "boom".to_string(),
                         is_error: true,
                         images: Vec::new(),
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c2".to_string(),
                         content: "ok".to_string(),
                         is_error: false,
@@ -2015,6 +2025,7 @@ mod tests {
         });
         messages.push(Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: call,
                 content: "12:00".to_string(),
                 is_error: false,
@@ -2036,6 +2047,7 @@ mod image_tests {
     fn images_decode_to_bedrock_and_degrade_without_payload_text() {
         for media in crate::model::IMAGE_MEDIA_TYPES {
             let block = map_user_block(&UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "a".into(),
                 content: "text".into(),
                 is_error: false,
@@ -2072,6 +2084,7 @@ mod image_tests {
             assert!(!text.contains(data));
         }
         let block = map_user_block(&UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: "a".into(),
             content: String::new(),
             is_error: false,
@@ -2084,5 +2097,75 @@ mod image_tests {
             panic!("tool result")
         };
         assert_eq!(result.content().len(), 1);
+    }
+}
+
+fn bedrock_document(document: &crate::model::ToolDocument) -> ToolResultContentBlock {
+    use aws_sdk_bedrockruntime::types::{DocumentBlock, DocumentFormat, DocumentSource};
+    if document.media_type == "application/pdf"
+        && let Ok(bytes) = aws_smithy_types::base64::decode(&document.data)
+        && let Ok(block) = DocumentBlock::builder()
+            .format(DocumentFormat::Pdf)
+            .name("document")
+            .source(DocumentSource::Bytes(Blob::new(bytes)))
+            .build()
+    {
+        return ToolResultContentBlock::Document(block);
+    }
+    ToolResultContentBlock::Text(format!(
+        "[document omitted: unsupported or undecodable document ({})]",
+        document.media_type
+    ))
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    use crate::model::ToolDocument;
+    #[test]
+    fn document_mapping_and_degradation() {
+        use aws_sdk_bedrockruntime::types::{DocumentFormat, DocumentSource};
+        let document = ToolDocument {
+            media_type: "application/pdf".into(),
+            data: "eA==".into(),
+        };
+        let block = map_user_block(&UserBlock::ToolResult {
+            call_id: "c".into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![],
+            documents: vec![document.clone()],
+        });
+        let BedrockContentBlock::ToolResult(result) = block else {
+            panic!("tool result")
+        };
+        assert_eq!(result.content().len(), 1);
+        let ToolResultContentBlock::Document(doc) = &result.content()[0] else {
+            panic!("document")
+        };
+        assert_eq!(doc.format(), &DocumentFormat::Pdf);
+        assert_eq!(doc.name(), "document");
+        assert!(
+            matches!(doc.source(),Some(DocumentSource::Bytes(bytes)) if bytes.as_ref() == b"x")
+        );
+        for invalid in [
+            ToolDocument {
+                media_type: "text/plain".into(),
+                ..document.clone()
+            },
+            ToolDocument {
+                data: "!".into(),
+                ..document
+            },
+        ] {
+            assert!(
+                matches!(bedrock_document(&invalid),ToolResultContentBlock::Text(text) if text.contains(&invalid.media_type))
+            );
+        }
+        assert!(
+            BedrockBackend::new("claude-sonnet-5-5")
+                .unwrap()
+                .accepts_documents()
+        );
     }
 }

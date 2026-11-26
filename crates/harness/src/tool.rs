@@ -142,9 +142,18 @@ pub struct ToolResult {
     /// Image attachments, separate from text and offloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::model::ToolImage>,
+    /// Native document attachments alongside extracted text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<crate::model::ToolDocument>,
 }
 
 impl ToolResult {
+    /// Attach native documents to this result.
+    #[must_use]
+    pub fn with_documents(mut self, documents: Vec<crate::model::ToolDocument>) -> Self {
+        self.documents = documents;
+        self
+    }
     /// Attach images to this result.
     #[must_use]
     pub fn with_images(mut self, images: Vec<crate::model::ToolImage>) -> Self {
@@ -160,6 +169,7 @@ impl ToolResult {
             offload_path: None,
             is_error: false,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 
@@ -172,6 +182,7 @@ impl ToolResult {
             offload_path: None,
             is_error: true,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 
@@ -197,6 +208,7 @@ impl ToolResult {
                 offload_path: None,
                 is_error: false,
                 images: Vec::new(),
+                documents: Vec::new(),
             };
         }
 
@@ -212,6 +224,7 @@ impl ToolResult {
             offload_path: Some(offload_path),
             is_error: false,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 }
@@ -526,5 +539,31 @@ mod image_tests {
         }]);
         let json = serde_json::to_string(&result).unwrap();
         assert_eq!(serde_json::from_str::<ToolResult>(&json).unwrap(), result);
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn document_free_and_document_round_trip() {
+        for result in [
+            ToolResult::ok("ok"),
+            ToolResult::error("bad"),
+            ToolResult::with_detail("ok", "detail", &ToolCtx::stub()),
+        ] {
+            assert!(result.documents.is_empty());
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("documents")
+            );
+        }
+        let result = ToolResult::ok("text").with_documents(vec![crate::model::ToolDocument {
+            media_type: "application/pdf".into(),
+            data: "eA==".into(),
+        }]);
+        let raw = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<ToolResult>(&raw).unwrap(), result);
     }
 }

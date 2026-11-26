@@ -73,9 +73,16 @@ pub struct MockBackend {
     /// daemon.
     context_limit_override: Option<u32>,
     accepts_images: bool,
+    accepts_documents: bool,
 }
 
 impl MockBackend {
+    /// Override native document delivery.
+    #[must_use]
+    pub fn with_accepts_documents(mut self, accepts: bool) -> Self {
+        self.accepts_documents = accepts;
+        self
+    }
     /// Override whether images are delivered by this scripted backend.
     #[must_use]
     pub fn with_accepts_images(mut self, accepts: bool) -> Self {
@@ -98,6 +105,7 @@ impl MockBackend {
             output_cap_override: None,
             context_limit_override: None,
             accepts_images: true,
+            accepts_documents: false,
         }
     }
 
@@ -235,6 +243,9 @@ impl MockBackend {
 
 #[async_trait]
 impl ModelBackend for MockBackend {
+    fn accepts_documents(&self) -> bool {
+        self.accepts_documents
+    }
     fn accepts_images(&self) -> bool {
         self.accepts_images
     }
@@ -361,6 +372,67 @@ pub const TEST_PNG: &[u8] = &[
     0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
     39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
+
+/// A valid five-object PDF with a real xref table and escaped text.
+pub fn minimal_pdf(text: &str) -> Vec<u8> {
+    pdf_with_stream(&pdf_text_stream(text), "")
+}
+
+fn pdf_text_stream(text: &str) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    format!("BT /F1 24 Tf 72 100 Td ({escaped}) Tj ET").into_bytes()
+}
+
+/// Build a PDF from a literal stream, optionally with a stream filter.
+pub fn pdf_with_stream(stream: &[u8], filter: &str) -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        [format!("<< /Length {} {filter} >>\nstream\n", stream.len()).into_bytes(),stream.to_vec(),b"\nendstream".to_vec()].concat(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        bytes.extend_from_slice(object);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    bytes
+}
+
+/// Pad inside the content stream, preserving the EOF and valid xref offsets.
+pub fn minimal_pdf_sized(text: &str, total_bytes: usize) -> Vec<u8> {
+    let mut stream = pdf_text_stream(text);
+    loop {
+        let bytes = pdf_with_stream(&stream, "");
+        match bytes.len().cmp(&total_bytes) {
+            std::cmp::Ordering::Equal => return bytes,
+            std::cmp::Ordering::Less => {
+                stream.resize(stream.len() + total_bytes - bytes.len(), b' ');
+            }
+            std::cmp::Ordering::Greater => {
+                stream.truncate(stream.len() - (bytes.len() - total_bytes));
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -2201,6 +2201,7 @@ impl FinishOutcome {
     ) -> Self {
         Self {
             result: UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: call_id.to_string(),
                 content,
                 is_error: true,
@@ -2260,6 +2261,7 @@ fn checks_rejected(
 ) -> FinishOutcome {
     FinishOutcome {
         result: UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: call_id.to_string(),
             content: rejection_content(claim, &report),
             is_error: true,
@@ -2361,6 +2363,7 @@ async fn handle_finish_call(
                     ack(call_id)
                 } else {
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: call_id.to_string(),
                         content: no_change_rejection_content(),
                         is_error: true,
@@ -2528,6 +2531,7 @@ async fn handle_finish_call(
             if change == ChangeEvidence::TreeChanged {
                 return FinishOutcome {
                     result: UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: call_id.to_string(),
                         content: modified_workspace_rejection_content(&current),
                         is_error: true,
@@ -2597,6 +2601,7 @@ async fn handle_finish_call(
 /// exactly across the five accepted paths.
 fn ack(call_id: &str) -> UserBlock {
     UserBlock::ToolResult {
+        documents: Vec::new(),
         call_id: call_id.to_string(),
         content: "finish acknowledged".to_string(),
         is_error: false,
@@ -3503,6 +3508,8 @@ pub struct CompactionElision {
     pub offload_path: PathBuf,
     /// Image attachments discarded with this elision.
     pub images_dropped: usize,
+    /// Native documents discarded by this elision.
+    pub documents_dropped: usize,
 }
 
 /// What one [`compact_history`] walk did — the mechanical shape both the
@@ -3812,6 +3819,7 @@ pub fn compact_history(
                 call_id,
                 content: result_content,
                 images,
+                documents,
                 ..
             } = block
             else {
@@ -3878,8 +3886,10 @@ pub fn compact_history(
                 tool_name: call.name.clone(),
                 offload_path: offload_path.clone(),
                 images_dropped: images.len(),
+                documents_dropped: documents.len(),
             });
             images.clear();
+            documents.clear();
             results_elided += 1;
             // Only `content` changes — `call_id` and `is_error` are the
             // steering signals and pass through untouched.
@@ -4017,6 +4027,7 @@ fn record_compaction(
                             "offload_path": e.offload_path.display().to_string(),
                         });
                         if e.images_dropped > 0 { value["images_dropped"] = json!(e.images_dropped); }
+                        if e.documents_dropped > 0 { value["documents_dropped"] = json!(e.documents_dropped); }
                         value
                     })
                     .collect::<Vec<_>>(),
@@ -4493,7 +4504,7 @@ async fn run_loop_body(
     // `messages` are only serialized when the writer is enabled.
     if writer.is_enabled() {
         let mut transcript_messages = messages.clone();
-        clear_history_images(&mut transcript_messages);
+        clear_history_attachments(&mut transcript_messages);
         let mut run_start = json!({
             "transcript_version": crate::transcript::TRANSCRIPT_VERSION,
             "harness_version": env!("CARGO_PKG_VERSION"),
@@ -4791,6 +4802,10 @@ async fn run_loop_body(
             let (count, base64_chars) = history_image_sizes(&messages);
             if count > 0 {
                 request_event["images"] = json!({"count": count, "base64_chars": base64_chars, "delivered": backend.accepts_images()});
+            }
+            let (count, base64_chars) = history_document_sizes(&messages);
+            if count > 0 {
+                request_event["documents"] = json!({"count":count,"base64_chars":base64_chars,"delivered":backend.accepts_documents()});
             }
             writer.emit("model_request", request_event);
         }
@@ -5684,14 +5699,19 @@ async fn run_loop_body(
                     if !result.images.is_empty() {
                         event["images"] = json!(result.images.iter().map(|image| json!({"media_type": image.media_type, "base64_chars": image.data.len()})).collect::<Vec<_>>());
                     }
+                    if !result.documents.is_empty() {
+                        event["documents"] = json!(result.documents.iter().map(|doc| json!({"media_type":doc.media_type,"base64_chars":doc.data.len()})).collect::<Vec<_>>());
+                    }
                     writer.emit("tool_result", event);
                 }
                 let images = audited_tool_images(&result, &call.id, &call.name, writer);
+                let documents = audited_tool_documents(&result, &call.id, &call.name, writer);
                 results.push(UserBlock::ToolResult {
                     call_id: call.id.clone(),
                     content,
                     is_error: result.is_error,
                     images,
+                    documents,
                 });
 
                 // Observe the actual tool ToolResult for finish-recovery
@@ -5736,7 +5756,7 @@ async fn run_loop_body(
             }
         }
         messages.push(Message::User { content: results });
-        retain_history_images(&mut messages);
+        retain_history_attachments(&mut messages);
 
         // Mirror the finish-recovery done-oracle into RunStats so EVERY
         // terminal (StoppedWithoutFinish, MaxIterations, Finished, the recovery
@@ -6157,12 +6177,14 @@ pub async fn reconcile_crash_tail(
         };
         results.push(match completed {
             Some((is_error, summary)) => UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: call.id.clone(),
                 content: summary,
                 is_error,
                 images: Vec::new(),
             },
             None => UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: call.id.clone(),
                 content: "interrupted by host restart".to_string(),
                 is_error: true,
@@ -6650,13 +6672,20 @@ fn retry_delay(base: Duration, attempt: u32) -> Duration {
 
 /// Number of recent image-bearing tool results retained in checkpoints.
 pub const IMAGE_HISTORY_RETAIN: usize = 4;
+/// Keep only two native PDFs: extracted text survives and two 4 MiB files
+/// have the same order of base64 volume as the retained image window.
+pub const DOCUMENT_HISTORY_RETAIN: usize = 2;
 
-fn clear_history_images(messages: &mut [Message]) {
+fn clear_history_attachments(messages: &mut [Message]) {
     for message in messages {
         if let Message::User { content } = message {
             for block in content {
-                if let UserBlock::ToolResult { images, .. } = block {
+                if let UserBlock::ToolResult {
+                    images, documents, ..
+                } = block
+                {
                     images.clear();
+                    documents.clear();
                 }
             }
         }
@@ -6679,17 +6708,46 @@ fn history_image_sizes(messages: &[Message]) -> (usize, usize) {
     (count, chars)
 }
 
-fn retain_history_images(messages: &mut [Message]) {
-    let mut retained = 0;
+fn history_document_sizes(messages: &[Message]) -> (usize, usize) {
+    let mut count = 0;
+    let mut chars = 0;
+    for message in messages {
+        if let Message::User { content } = message {
+            for block in content {
+                if let UserBlock::ToolResult { documents, .. } = block {
+                    count += documents.len();
+                    chars += documents
+                        .iter()
+                        .map(|document| document.data.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+    }
+    (count, chars)
+}
+
+fn retain_history_attachments(messages: &mut [Message]) {
+    let mut retained_images = 0;
+    let mut retained_documents = 0;
     for message in messages.iter_mut().rev() {
         if let Message::User { content } = message {
             for block in content.iter_mut().rev() {
-                if let UserBlock::ToolResult { images, .. } = block
-                    && !images.is_empty()
+                if let UserBlock::ToolResult {
+                    images, documents, ..
+                } = block
                 {
-                    retained += 1;
-                    if retained > IMAGE_HISTORY_RETAIN {
-                        images.clear();
+                    if !images.is_empty() {
+                        retained_images += 1;
+                        if retained_images > IMAGE_HISTORY_RETAIN {
+                            images.clear();
+                        }
+                    }
+                    if !documents.is_empty() {
+                        retained_documents += 1;
+                        if retained_documents > DOCUMENT_HISTORY_RETAIN {
+                            documents.clear();
+                        }
                     }
                 }
             }
@@ -6715,6 +6773,24 @@ fn audited_tool_images(
     }).collect()
 }
 
+fn audited_tool_documents(
+    result: &ToolResult,
+    call_id: &str,
+    tool_name: &str,
+    writer: &mut TranscriptWriter,
+) -> Vec<model::ToolDocument> {
+    if result.is_error && !result.documents.is_empty() {
+        writer.emit("contract_violation", json!({"kind":"error_result_with_documents", "call_id":call_id, "tool_name":tool_name, "document_count":result.documents.len()}));
+        return Vec::new();
+    }
+    result.documents.iter().filter_map(|document| {
+        if !model::DOCUMENT_MEDIA_TYPES.contains(&document.media_type.as_str()) || aws_smithy_types::base64::decode(&document.data).is_err() {
+            writer.emit("contract_violation", json!({"kind":"invalid_tool_document", "call_id":call_id, "media_type":document.media_type}));
+            None
+        } else { Some(document.clone()) }
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6731,7 +6807,7 @@ mod tests {
         render_tool_result, resolve_compact_trigger, resume, retry_delay, run, run_id,
         run_persisted, should_compact, token_budget_breached,
     };
-    use super::{audited_tool_images, clear_history_images};
+    use super::{audited_tool_images, clear_history_attachments};
     use crate::exec::{
         ChangeEvidence, ChangeObserver, CheckCommand, CheckReport, ChecksRunner, TreeObservation,
     };
@@ -10890,6 +10966,7 @@ mod tests {
         };
         let tool_result = Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "c-echo".to_string(),
                 content: "{}".to_string(),
                 is_error: false,
@@ -14617,6 +14694,7 @@ mod tests {
                 }
                 "tool_result" => {
                     pending.push(UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: line["call_id"].as_str().expect("call_id").to_string(),
                         content: line["content"].as_str().expect("content").to_string(),
                         is_error: line["is_error"].as_bool().expect("is_error"),
@@ -14663,7 +14741,7 @@ mod tests {
         let (requests, run_start) = reconstruct_transcript(lines);
         let mut seen = backend.messages_seen();
         for history in &mut seen {
-            clear_history_images(history);
+            clear_history_attachments(history);
         }
         let systems = backend.systems_seen();
         assert_eq!(
@@ -15283,6 +15361,7 @@ mod tests {
         };
         let tool_result = Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "c-echo".to_string(),
                 content: "{}".to_string(),
                 is_error: false,
@@ -18457,6 +18536,153 @@ mod tests {
     }
 
     #[tokio::test]
+    // One scripted run pins retention, feedback and transcript redaction together.
+    #[allow(clippy::too_many_lines)]
+    async fn mixed_document_feedback_retains_independent_windows() {
+        for delivered in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("images.jsonl");
+            std::fs::write(dir.path().join("pixel.png"), crate::test_support::TEST_PNG).unwrap();
+            std::fs::write(dir.path().join("text"), "plain").unwrap();
+            std::fs::write(
+                dir.path().join("doc.pdf"),
+                crate::test_support::minimal_pdf("Hello PDF"),
+            )
+            .unwrap();
+            let mut script: Vec<_> = (0..6)
+                .map(|i| {
+                    turn_with(
+                        vec![tool_call(
+                            &format!("c{i}"),
+                            "read_file",
+                            serde_json::json!({"path":"pixel.png"}),
+                        )],
+                        StopReason::ToolUse,
+                    )
+                })
+                .collect();
+            for i in 0..3 {
+                script.push(turn_with(
+                    vec![tool_call(
+                        &format!("d{i}"),
+                        "read_file",
+                        serde_json::json!({"path":"doc.pdf"}),
+                    )],
+                    StopReason::ToolUse,
+                ));
+            }
+            script.push(turn_with(
+                vec![tool_call(
+                    "text",
+                    "read_file",
+                    serde_json::json!({"path":"text"}),
+                )],
+                StopReason::ToolUse,
+            ));
+            script.push(finish_call(
+                "cf",
+                serde_json::json!({"disposition":"done","summary":"ok"}),
+            ));
+            let backend = MockBackend::from_turns(script)
+                .with_accepts_images(delivered)
+                .with_accepts_documents(delivered);
+            let tools = registry_with_finish_echo_read_file();
+            let ctx = plain_ctx(dir.path());
+            let config = RunConfig::new("read the images and PDFs", 12)
+                .with_transcript(path.clone(), "images");
+            run(&backend, &tools, &ctx, &config).await;
+            let seen = backend.messages_seen();
+            let second = seen[1].last().unwrap();
+            assert!(
+                matches!(second,Message::User{content} if matches!(&content[0],UserBlock::ToolResult{images,..} if images==&vec![png_image()]))
+            );
+            let final_history = seen.last().unwrap();
+            let results: Vec<_> = final_history
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User { content } => Some(content),
+                    Message::Assistant { .. } => None,
+                })
+                .flatten()
+                .filter_map(|b| match b {
+                    UserBlock::ToolResult {
+                        call_id,
+                        content,
+                        images,
+                        documents,
+                        ..
+                    } => Some((call_id, content, images, documents)),
+                    UserBlock::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(results.len(), 10);
+            for (i, (id, text, images, _)) in results[..6].iter().enumerate() {
+                assert_eq!(id.as_str(), format!("c{i}"));
+                assert_eq!(
+                    text.as_str(),
+                    format!(
+                        "pixel.png: image/png image, {} bytes",
+                        crate::test_support::TEST_PNG.len()
+                    )
+                );
+                assert_eq!(images.len(), usize::from(i >= 2));
+            }
+            for (i, (id, text, images, documents)) in results[6..9].iter().enumerate() {
+                assert_eq!(id.as_str(), format!("d{i}"));
+                assert!(text.contains("Hello PDF"));
+                assert!(images.is_empty());
+                assert_eq!(documents.len(), usize::from(i >= 1));
+            }
+            assert!(results[9].2.is_empty());
+            assert!(results[9].3.is_empty());
+            let mut redacted = final_history.clone();
+            clear_history_attachments(&mut redacted);
+            assert_eq!(super::history_document_sizes(&redacted), (0, 0));
+            let lines = read_transcript_lines(&path);
+            let tool_lines: Vec<_> = lines
+                .iter()
+                .filter(|line| line["event"] == "tool_result")
+                .collect();
+            assert_eq!(
+                tool_lines[0]["images"],
+                serde_json::json!([{"media_type":"image/png","base64_chars":png_image().data.len()}])
+            );
+            assert!(tool_lines[6].get("images").is_none());
+            assert_eq!(
+                tool_lines[6]["documents"],
+                serde_json::json!([{"media_type":"application/pdf","base64_chars":pdf_document().data.len()}])
+            );
+            assert!(tool_lines[9].get("documents").is_none());
+            let requests: Vec<_> = lines
+                .iter()
+                .filter(|line| line["event"] == "model_request")
+                .collect();
+            assert!(requests[0].get("images").is_none());
+            assert!(requests[0].get("documents").is_none());
+            assert_eq!(
+                requests[7]["documents"],
+                serde_json::json!({"count":1,"base64_chars":pdf_document().data.len(),"delivered":delivered})
+            );
+            assert_eq!(requests[9]["documents"]["count"], 2);
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(&pdf_document().data)
+            );
+            assert_eq!(
+                requests[1]["images"],
+                serde_json::json!({"count":1,"base64_chars":png_image().data.len(),"delivered":delivered})
+            );
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(&png_image().data)
+            );
+            assert_reconstruction_matches(&lines, &backend);
+        }
+    }
+
+    #[tokio::test]
     async fn image_read_feedback_retention_and_metadata_only_transcript() {
         for delivered in [true, false] {
             let dir = TempDir::new().unwrap();
@@ -18557,6 +18783,68 @@ mod tests {
         }
     }
 
+    fn pdf_document() -> model::ToolDocument {
+        model::ToolDocument {
+            media_type: "application/pdf".into(),
+            data: aws_smithy_types::base64::encode(crate::test_support::minimal_pdf("Hello PDF")),
+        }
+    }
+
+    #[test]
+    fn invalid_and_error_documents_are_audited_and_dropped() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let cfg = crate::transcript::TranscriptConfig {
+            path: path.clone(),
+            label: "audit".into(),
+        };
+        let mut writer = TranscriptWriter::open(Some(&cfg));
+        assert!(
+            super::audited_tool_documents(
+                &ToolResult::error("bad").with_documents(vec![pdf_document()]),
+                "a",
+                "read_file",
+                &mut writer
+            )
+            .is_empty()
+        );
+        for image in [
+            model::ToolDocument {
+                media_type: "text/plain".into(),
+                data: "eA==".into(),
+            },
+            model::ToolDocument {
+                media_type: "application/pdf".into(),
+                data: "!!!".into(),
+            },
+        ] {
+            assert!(
+                super::audited_tool_documents(
+                    &ToolResult::ok("bad").with_documents(vec![image]),
+                    "b",
+                    "read_file",
+                    &mut writer
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(
+            super::audited_tool_documents(
+                &ToolResult::ok("ok").with_documents(vec![pdf_document()]),
+                "c",
+                "read_file",
+                &mut writer
+            ),
+            vec![pdf_document()]
+        );
+        let lines = read_transcript_lines(&path);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["kind"], "error_result_with_documents");
+        assert_eq!(lines[0]["document_count"], 1);
+        assert_eq!(lines[1]["kind"], "invalid_tool_document");
+        assert_eq!(lines[2]["kind"], "invalid_tool_document");
+    }
+
     #[test]
     fn invalid_and_error_images_are_audited_and_dropped() {
         let dir = TempDir::new().unwrap();
@@ -18617,14 +18905,17 @@ mod tests {
         let mut messages = paired_history(12);
         for idx in [2, 24] {
             if let Message::User { content } = &mut messages[idx]
-                && let UserBlock::ToolResult { images, .. } = &mut content[0]
+                && let UserBlock::ToolResult {
+                    images, documents, ..
+                } = &mut content[0]
             {
                 images.push(png_image());
+                documents.push(pdf_document());
             }
         }
         let recent = messages[24].clone();
         let mut text_only = messages.clone();
-        clear_history_images(&mut text_only);
+        clear_history_attachments(&mut text_only);
         let ctx = ToolCtx::stub();
         let outcome = compact_history(&mut messages, &ctx, 10, 2000, 7);
         compact_history(&mut text_only, &ctx, 10, 2000, 7);
@@ -18654,6 +18945,12 @@ mod tests {
         assert_eq!(lines[0]["elided"][0]["images_dropped"], 1);
         assert!(lines[0]["elided"][1].get("images_dropped").is_none());
         assert_eq!(outcome.elided[0].images_dropped, 1);
+        assert_eq!(outcome.elided[0].documents_dropped, 1);
+        assert_eq!(lines[0]["elided"][0]["documents_dropped"], 1);
+        assert!(lines[0]["elided"][1].get("documents_dropped").is_none());
+        assert!(
+            matches!(&messages[2],Message::User{content} if matches!(&content[0],UserBlock::ToolResult{documents,..} if documents.is_empty()))
+        );
         assert_eq!(messages[24], recent);
         assert!(
             matches!(&messages[2],Message::User{content} if matches!(&content[0],UserBlock::ToolResult{images,..} if images.is_empty()))
@@ -18721,6 +19018,7 @@ mod tests {
             });
             messages.push(Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: id,
                     content: format!("result {i}"),
                     is_error: false,
@@ -18981,6 +19279,7 @@ mod tests {
             });
             messages.push(Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: format!("c{i}"),
                     content: "x".to_string(),
                     is_error: false,
@@ -19123,6 +19422,7 @@ mod tests {
             unreachable!();
         };
         content.push(UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: "ghost".to_string(),
             content: orphan_content.to_string(),
             is_error: true,
@@ -19357,6 +19657,7 @@ mod tests {
             });
             messages.push(Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: "ollama-call-0".to_string(),
                     content: format!("result {i}"),
                     is_error: false,
@@ -19490,6 +19791,7 @@ mod tests {
         let synthetic = "synthetic reconcile result";
         messages.push(Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "ollama-call-0".to_string(),
                 content: synthetic.to_string(),
                 is_error: false,
@@ -21689,6 +21991,7 @@ mod tests {
             &Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "dangling-call-1".to_string(),
                         content: "interrupted by host restart".to_string(),
                         is_error: true,
@@ -21913,6 +22216,7 @@ mod tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c1".to_string(),
                         content: "{\"x\":1}".to_string(),
                         is_error: false,
@@ -22101,6 +22405,7 @@ mod tests {
                 },
                 Message::User {
                     content: vec![UserBlock::ToolResult {
+                        documents: vec![super::pdf_document()],
                         call_id: "image".into(),
                         content: "image summary".into(),
                         is_error: false,
@@ -22129,8 +22434,17 @@ mod tests {
                 super::super::history_image_sizes(&backend.messages_seen()[0]).0,
                 1
             );
+            assert_eq!(
+                super::super::history_document_sizes(&backend.messages_seen()[0]).0,
+                1
+            );
             let lines = read_transcript_lines(&path);
             assert_eq!(lines[0]["event"], "run_start");
+            assert!(
+                !serde_json::to_string(&lines[0])
+                    .unwrap()
+                    .contains(&super::pdf_document().data)
+            );
             assert!(
                 !serde_json::to_string(&lines[0])
                     .unwrap()
@@ -22354,6 +22668,7 @@ mod tests {
                 },
                 Message::User {
                     content: vec![UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c-e".to_string(),
                         content: "{}".to_string(),
                         is_error: false,
@@ -22497,6 +22812,7 @@ mod tests {
                 Some(&Message::User {
                     content: vec![
                         UserBlock::ToolResult {
+                            documents: Vec::new(),
                             call_id: "c1".to_string(),
                             content: "interrupted by host restart".to_string(),
                             is_error: true,

@@ -56,7 +56,7 @@ coverage.
 
 | Tool | Purpose | Input (shape) | Output contract |
 |---|---|---|---|
-| `read_file` | Read a file region | `path`, `offset?`, `limit?` | raw text in build mode, line-numbered text in answer mode; truncation note + offload path if large; PNG/JPEG/GIF/WebP detected by content return an image attachment up to 3,145,728 bytes (offset/limit ignored for images) |
+| `read_file` | Read a file region | `path`, `offset?`, `limit?` | raw text in build mode, line-numbered text in answer mode; truncation note + offload path if large; PNG/JPEG/GIF/WebP detected by content return an image attachment up to 3,145,728 bytes (offset/limit ignored for images); PDFs detected by `%PDF-` return extracted text plus an `application/pdf` document attachment up to 4,194,304 bytes (offset/limit ignored); over-cap PDFs and PDFs without a text layer say so in the summary |
 | `list_files` | Glob / directory listing | `glob` or `dir` | paths (capped) + total count |
 | `search_code` | ripgrep content search | `pattern`, `path_glob?` | `file:line` + matched line, capped, "N more in `<path>`" |
 | `edit_file` | Exact string-replace edit; creates file if absent | `path`, `old_string`, `new_string` (or `content` for new file) | ok + lines changed, **or** a steering error (no-unique-match → candidate locations) |
@@ -76,7 +76,7 @@ The generalization that protects the context window on every call (see
 
 - **Rust trait:** `trait Tool { fn name(&self) -> &str; fn schema(&self) ->
   serde_json::Value; async fn run(&self, input, ctx) -> ToolResult; }`.
-- **`ToolResult { summary, detail: Option, offload_path: Option, is_error, images: Vec<ToolImage> }`** —
+- **`ToolResult { summary, detail: Option, offload_path: Option, is_error, images: Vec<ToolImage>, documents: Vec<ToolDocument> }`** —
   `summary` is always small; `detail` is bounded (~25K char cap); the **full**
   output is persisted to a run-scoped dir and its path advertised, so aggressive
   trimming stays safe (the agent can `read_file` the path for more).

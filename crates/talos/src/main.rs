@@ -765,6 +765,24 @@ enum Backend {
 
 #[async_trait]
 impl ModelBackend for Backend {
+    // Forward capabilities to prevent telemetry drift from actual delivery.
+    fn accepts_images(&self) -> bool {
+        match self {
+            Self::Anthropic(b) => b.accepts_images(),
+            Self::Bedrock(b) => b.accepts_images(),
+            Self::Ollama(b) => b.accepts_images(),
+        }
+    }
+
+    // Forward capabilities to prevent telemetry drift from actual delivery.
+    fn accepts_documents(&self) -> bool {
+        match self {
+            Self::Anthropic(b) => b.accepts_documents(),
+            Self::Bedrock(b) => b.accepts_documents(),
+            Self::Ollama(b) => b.accepts_documents(),
+        }
+    }
+
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
         match self {
             Self::Anthropic(b) => b.turn(req).await,
@@ -2608,6 +2626,24 @@ mod tests {
     /// silently disable compaction on the only backend that supports it),
     /// and must not clobber the existing `output_cap` forward while doing it.
     #[test]
+    fn backend_dispatch_forwards_attachment_capabilities() {
+        let anthropic = Backend::Anthropic(AnthropicBackend::new("claude-haiku-4-5", "k"));
+        let bedrock = Backend::Bedrock(BedrockBackend::new("claude-sonnet-5-5").unwrap());
+        let ollama = Backend::Ollama(OllamaBackend::new("m", "http://localhost:11434"));
+        assert!(anthropic.accepts_documents());
+        assert!(bedrock.accepts_documents());
+        assert!(!ollama.accepts_documents());
+        assert!(anthropic.accepts_images());
+        assert!(bedrock.accepts_images());
+        assert!(!ollama.accepts_images());
+        assert!(
+            Backend::Ollama(OllamaBackend::new("m", "http://localhost:11434").with_vision(true))
+                .accepts_images()
+        );
+    }
+
+    #[test]
+
     fn backend_dispatch_forwards_context_limit_and_keeps_output_cap() {
         // Unpinned inner: context_limit forwards `None`, output_cap forwards
         // the fallback resolution.

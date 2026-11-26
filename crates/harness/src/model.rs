@@ -109,6 +109,9 @@ pub enum UserBlock {
         is_error: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ToolImage>,
+        /// Optional native document; extracted text also survives in result content.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        documents: Vec<ToolDocument>,
     },
 }
 
@@ -120,6 +123,17 @@ pub struct ToolImage {
     /// Standard padded base64 image bytes.
     pub data: String,
 }
+
+/// A base64 document a provider may deliver natively, alongside extracted text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDocument {
+    /// Document MIME type.
+    pub media_type: String,
+    /// Standard padded base64 bytes.
+    pub data: String,
+}
+/// Supported native document media types.
+pub const DOCUMENT_MEDIA_TYPES: [&str; 1] = ["application/pdf"];
 
 /// Image formats understood by the harness.
 pub const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -662,6 +676,12 @@ pub struct OutputCapResolution {
 /// [`crate::tool::Tool`]).
 #[async_trait]
 pub trait ModelBackend: Send + Sync {
+    /// Fail closed: only backends sending native document blocks opt in.
+    /// Telemetry only; this never gates attachment creation.
+    fn accepts_documents(&self) -> bool {
+        false
+    }
+
     /// Whether this backend delivers image attachments to the model.
     fn accepts_images(&self) -> bool {
         true
@@ -867,12 +887,14 @@ mod tests {
     fn round_trip_user_block_all_variants() {
         round_trip(&UserBlock::Text("please do the thing".to_string()));
         round_trip(&UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: "call-1".to_string(),
             content: "ok: 3 lines".to_string(),
             is_error: false,
             images: Vec::new(),
         });
         round_trip(&UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: "call-1".to_string(),
             content: "file not found".to_string(),
             is_error: true,
@@ -886,6 +908,7 @@ mod tests {
             content: vec![
                 UserBlock::Text("hi".to_string()),
                 UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: "c1".to_string(),
                     content: "ok".to_string(),
                     is_error: false,
@@ -1241,6 +1264,15 @@ mod tests {
     /// A mock overriding ONLY `turn` — the whole surface a backend had
     /// before `output_cap` existed — so the default resolution is what it
     /// must inherit.
+    #[test]
+    fn document_capability_defaults_fail_closed() {
+        let backend: Arc<dyn ModelBackend> = Arc::new(TurnOnlyBackend);
+        assert!(!backend.accepts_documents());
+        let mock = crate::test_support::MockBackend::new(vec![]);
+        assert!(!mock.accepts_documents());
+        assert!(mock.with_accepts_documents(true).accepts_documents());
+    }
+
     struct TurnOnlyBackend;
 
     #[async_trait]
@@ -1430,6 +1462,7 @@ mod image_tests {
     fn image_serde_preserves_legacy_bytes_and_message_compatibility() {
         let legacy = r#"{"ToolResult":{"call_id":"c1","content":"x","is_error":false}}"#;
         let mut block = UserBlock::ToolResult {
+            documents: Vec::new(),
             call_id: "c1".into(),
             content: "x".into(),
             is_error: false,
@@ -1453,5 +1486,42 @@ mod image_tests {
             r#"{"ToolResult":{"call_id":"c1","content":"x","is_error":false,"images":[{"media_type":"image/png","data":"eA=="}]}}"#
         );
         assert_eq!(serde_json::from_str::<UserBlock>(&json).unwrap(), block);
+    }
+}
+
+pub(crate) fn document_delivery_note(documents: &[ToolDocument]) -> String {
+    if documents.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n[{} document(s) omitted: this backend cannot accept document blocks; extracted text is included above]",
+            documents.len()
+        )
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn document_serde_and_delivery_note() {
+        let doc = ToolDocument {
+            media_type: "application/pdf".into(),
+            data: "eA==".into(),
+        };
+        let block = UserBlock::ToolResult {
+            call_id: "c".into(),
+            content: "text".into(),
+            is_error: false,
+            images: vec![],
+            documents: vec![doc.clone()],
+        };
+        let raw = serde_json::to_string(&block).unwrap();
+        assert_eq!(serde_json::from_str::<UserBlock>(&raw).unwrap(), block);
+        assert_eq!(document_delivery_note(&[]), "");
+        let note = document_delivery_note(&[doc]);
+        assert!(note.starts_with('\n'));
+        assert!(note.contains("1 document(s)"));
+        assert!(note.contains("cannot accept document blocks"));
     }
 }

@@ -12,6 +12,7 @@
 extend-ignore-re = ["\\b[0-9a-f]*[0-9][0-9a-f]*\\b"]
 
 [default.extend-words]
+Flate = "Flate"  # PDF FlateDecode stream filter (zlib compression)
 aci = "aci"   # agent-computer interface (Anthropic's term), not a typo of ACPI
 caf = "caf"   # leading letters of git SHAs we cite in docs (e.g. caf7549), and
               # the truncated "café" in the text-preview fixture — never "calf"

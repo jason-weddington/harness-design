@@ -37,14 +37,12 @@ pub struct BashTool;
 impl BashTool {
     /// Parse `timeout_secs` (optional integer), defaulting and clamping to the
     /// `[1, MAX_TIMEOUT_SECS]` range.
-    fn parse_timeout_secs(input: &Value) -> Result<u64, ToolResult> {
+    fn parse_timeout_secs(input: &Value) -> Result<u64, &'static str> {
         match input.get("timeout_secs") {
             None | Some(Value::Null) => Ok(DEFAULT_TIMEOUT_SECS),
             Some(value) => match value.as_u64() {
                 Some(secs) => Ok(secs.clamp(1, MAX_TIMEOUT_SECS)),
-                None => Err(ToolResult::error(
-                    "bash `timeout_secs` must be a positive integer",
-                )),
+                None => Err("bash `timeout_secs` must be a positive integer"),
             },
         }
     }
@@ -91,7 +89,7 @@ impl Tool for BashTool {
         };
         let timeout_secs = match Self::parse_timeout_secs(&input) {
             Ok(secs) => secs,
-            Err(result) => return result,
+            Err(reason) => return ToolResult::error(reason),
         };
 
         let spec = ExecSpec::new(

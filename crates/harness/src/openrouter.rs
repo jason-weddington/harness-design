@@ -233,6 +233,7 @@ fn build_request_body<'a>(
                             content,
                             is_error,
                             images,
+                            documents,
                         } => {
                             let mut text = if *is_error {
                                 format!("ERROR: {content}")
@@ -240,6 +241,7 @@ fn build_request_body<'a>(
                                 content.clone()
                             };
                             text.push_str(&crate::model::image_delivery_note(images, vision));
+                            text.push_str(&crate::model::document_delivery_note(documents));
                             messages
                                 .push(json!({"role":"tool","tool_call_id":call_id,"content":text}));
                             if vision && !images.is_empty() {
@@ -608,12 +610,14 @@ mod tests {
                 content: vec![
                     UserBlock::Text("one".into()),
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "id:1".into(),
                         content: "ok".into(),
                         is_error: false,
                         images: Vec::new(),
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "id:2".into(),
                         content: "bad".into(),
                         is_error: true,
@@ -1042,6 +1046,7 @@ mod image_tests {
     fn image_less_full_request_keeps_legacy_bytes() {
         let messages = vec![Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "c".into(),
                 content: "text".into(),
                 is_error: false,
@@ -1089,6 +1094,7 @@ mod image_tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "a".into(),
                         content: "a text".into(),
                         is_error: false,
@@ -1104,12 +1110,14 @@ mod image_tests {
                         ],
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "b".into(),
                         content: "b text".into(),
                         is_error: false,
                         images: vec![],
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c".into(),
                         content: "c text".into(),
                         is_error: false,
@@ -1177,5 +1185,43 @@ mod image_tests {
         let backend = OpenRouterBackend::new("m", "http://localhost");
         assert!(!backend.accepts_images());
         assert!(backend.with_vision(true).accepts_images());
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn documents_never_transmit_bytes() {
+        let messages = vec![Message::User {
+            content: vec![UserBlock::ToolResult {
+                call_id: "c".into(),
+                content: "extracted text".into(),
+                is_error: false,
+                images: vec![],
+                documents: vec![crate::model::ToolDocument {
+                    media_type: "application/pdf".into(),
+                    data: "cGRmLXNlbnRpbmVs".into(),
+                }],
+            }],
+        }];
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        for vision in [false, true] {
+            let body = build_request_body("m", None, vision, &req);
+            let raw = serde_json::to_string(&body).unwrap();
+            assert!(raw.contains("cannot accept document blocks"));
+            assert!(!raw.contains("cGRmLXNlbnRpbmVs"));
+            assert!(!raw.contains("image_url"));
+        }
     }
 }

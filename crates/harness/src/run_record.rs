@@ -908,6 +908,7 @@ mod tests {
             },
             Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: "c1".to_string(),
                     content: "fn add(a: i32, b: i32) -> i32 { a + b }".to_string(),
                     is_error: false,
@@ -947,12 +948,33 @@ mod tests {
 
     // ---- round-trip tests ----
 
+    // Additive documents keep the stored schema version unchanged.
+    #[test]
+    fn round_trip_run_record_with_documents() {
+        let mut record = sample_run_record();
+        round_trip(&record);
+        record.messages.push(Message::User {
+            content: vec![UserBlock::ToolResult {
+                images: Vec::new(),
+                call_id: "document-call".into(),
+                content: "image".into(),
+                is_error: false,
+                documents: vec![crate::model::ToolDocument {
+                    media_type: "application/pdf".into(),
+                    data: "eA==".into(),
+                }],
+            }],
+        });
+        round_trip(&record);
+    }
+
     #[test]
     fn round_trip_run_record_with_images() {
         let mut record = sample_run_record();
         round_trip(&record);
         record.messages.push(Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "image-call".into(),
                 content: "image".into(),
                 is_error: false,

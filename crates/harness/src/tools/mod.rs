@@ -1,6 +1,7 @@
 //! Concrete tools the agent can invoke.
 //!
-//! Each submodule ships one [`Tool`](crate::tool::Tool) implementation. The
+//! Each submodule ships one [`Tool`](crate::tool::Tool) implementation, except
+//! `pdf_text`, a shared helper without a tool. The
 //! trait, [`ToolResult`](crate::tool::ToolResult), and
 //! [`ToolRegistry`](crate::tool::ToolRegistry) themselves live in
 //! [`crate::tool`]; this module just gathers the concrete tools and offers
@@ -21,6 +22,7 @@ use crate::tools::run_checks::RunChecksTool;
 pub mod bash;
 pub mod edit_file;
 pub mod list_files;
+pub mod pdf_text;
 pub mod read_file;
 pub mod run_checks;
 

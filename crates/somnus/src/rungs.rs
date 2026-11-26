@@ -114,6 +114,7 @@ pub fn loop_input_messages(project_ref: &str, filtered: &LoopInput) -> Vec<Messa
         },
         Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: LOOP_INPUT_CALL_ID.to_string(),
                 content: payload,
                 is_error: false,

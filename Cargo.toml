@@ -48,6 +48,9 @@ clap = { version = "4", features = ["derive"] }
 # remote-reference resolvers and the CLI; we only ever validate against an
 # in-memory schema value. MIT.
 jsonschema = { version = "0.56", default-features = false }
+# Reviewed registry manifest: MIT, pure Rust, flate2 + thiserror only; no links or -sys.
+# Used only by crates/harness/src/tools/pdf_text.rs.
+pdf-text-extract = "0.2.0"
 # reqwest pinned to the rustls (ring) TLS backend — no system OpenSSL, no
 # native-tls. `default-features = false` drops the native-tls baseline; we
 # only opt back into the bits we actually need (`json` for body

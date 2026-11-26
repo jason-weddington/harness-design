@@ -997,6 +997,7 @@ fn build_request_body<'a>(
                             content,
                             is_error,
                             images,
+                            documents,
                         } => {
                             // tool_name is RESOLVED by scanning backwards
                             // through this request's own history for the
@@ -1017,6 +1018,7 @@ fn build_request_body<'a>(
                                 content.clone()
                             };
                             body.push_str(&crate::model::image_delivery_note(images, vision));
+                            body.push_str(&crate::model::document_delivery_note(documents));
                             if vision && !images.is_empty() {
                                 let mut message = WireMessage::simple(
                                     "user",
@@ -2097,6 +2099,7 @@ mod tests {
             },
             Message::User {
                 content: vec![UserBlock::ToolResult {
+                    documents: Vec::new(),
                     call_id: "ollama-call-0".to_string(),
                     content: "boom".to_string(),
                     is_error: true,
@@ -2136,6 +2139,7 @@ mod tests {
 
         let messages = vec![Message::User {
             content: vec![UserBlock::ToolResult {
+                documents: Vec::new(),
                 call_id: "ollama-call-99".to_string(),
                 content: "orphan".to_string(),
                 is_error: false,
@@ -2193,12 +2197,14 @@ mod tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "ollama-call-1".to_string(),
                         content: "for second".to_string(),
                         is_error: false,
                         images: Vec::new(),
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "ollama-call-0".to_string(),
                         content: "for first".to_string(),
                         is_error: false,
@@ -2250,6 +2256,7 @@ mod tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "ollama-call-0".to_string(),
                         content: "contents".to_string(),
                         is_error: false,
@@ -3424,6 +3431,7 @@ mod image_tests {
             Message::User {
                 content: vec![
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "a".into(),
                         content: "a text".into(),
                         is_error: false,
@@ -3439,12 +3447,14 @@ mod image_tests {
                         ],
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "b".into(),
                         content: "b text".into(),
                         is_error: false,
                         images: vec![],
                     },
                     UserBlock::ToolResult {
+                        documents: Vec::new(),
                         call_id: "c".into(),
                         content: "c text".into(),
                         is_error: false,
@@ -3530,5 +3540,53 @@ mod image_tests {
         message.images = Some(vec!["arbitrary payload"]);
         body.messages.push(message);
         assert_eq!(estimate_prompt_tokens(&body), 4096 / 4 + 1600);
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn documents_never_transmit_bytes() {
+        let messages = vec![
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                    id: "c".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path":"doc.pdf"}),
+                })],
+            },
+            Message::User {
+                content: vec![UserBlock::ToolResult {
+                    call_id: "c".into(),
+                    content: "extracted text".into(),
+                    is_error: false,
+                    images: vec![],
+                    documents: vec![crate::model::ToolDocument {
+                        media_type: "application/pdf".into(),
+                        data: "cGRmLXNlbnRpbmVs".into(),
+                    }],
+                }],
+            },
+        ];
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+        };
+        let req = TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        for vision in [false, true] {
+            let body = build_request_body("m", None, None, None, vision, &req).unwrap();
+            let raw = serde_json::to_string(&body).unwrap();
+            assert!(raw.contains("cannot accept document blocks"));
+            assert!(!raw.contains("cGRmLXNlbnRpbmVs"));
+            assert!(!raw.contains("image_url"));
+            assert!(body.messages.iter().all(|message| message.images.is_none()));
+        }
     }
 }
