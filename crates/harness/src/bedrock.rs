@@ -6,8 +6,10 @@
 //! Non-streaming Converse API only (this slice). A single
 //! [`ModelBackend::turn`] call POSTs the SDK's `Converse` operation, awaits
 //! the full JSON response, and translates the Bedrock-native shape into the
-//! normalized types in [`crate::model`]. Converse streaming, prompt caching
-//! (Bedrock `cachePoint`) are out of scope.
+//! normalized types in [`crate::model`]. Converse streaming and explicit prompt caching
+//! (Bedrock `cachePoint`) are out of scope. `Document::Object` uses a
+//! `HashMap`, while implicit prompt-cache keys are byte-exact: request JSON
+//! is recursively canonicalized before signing to preserve cache reuse.
 //!
 //! ## Design pins (don't re-derive — implement as written)
 //!
@@ -81,6 +83,12 @@ use aws_sdk_bedrockruntime::types::{
 use aws_sdk_bedrockruntime::{Client, Config};
 use aws_smithy_http_client::Builder as HttpClientBuilder;
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_runtime_api::client::interceptors::Intercept;
+use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_types::body::SdkBody;
+use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::retry::RetryConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 use aws_smithy_types::{Blob, Document, Number, base64};
@@ -91,6 +99,71 @@ use crate::model::{
     AssistantTurn, BackendError, ContentBlock, Message, ModelBackend, StopReason, TerminalKind,
     ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
 };
+
+#[derive(Debug)]
+struct CanonicalJsonInterceptor;
+
+impl Intercept for CanonicalJsonInterceptor {
+    fn name(&self) -> &'static str {
+        "canonical-json"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let request = context.request_mut();
+        if let Some(canonical) = request.body().bytes().and_then(canonical_json_bytes) {
+            let length = canonical.len();
+            *request.body_mut() = SdkBody::from(canonical);
+            request
+                .headers_mut()
+                .insert("content-length", length.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn canonical_json_bytes(body: &[u8]) -> Option<Vec<u8>> {
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    let mut output = String::new();
+    write_canonical_json(&value, &mut output);
+    Some(output.into_bytes())
+}
+
+fn write_canonical_json(value: &Value, output: &mut String) {
+    match value {
+        Value::Object(object) => {
+            let mut members: Vec<_> = object.iter().collect();
+            // Keep the comparator explicit: canonical order must not depend on map storage.
+            #[allow(clippy::unnecessary_sort_by)]
+            members.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            output.push('{');
+            for (index, (key, value)) in members.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&Value::String(key.clone()).to_string());
+                output.push(':');
+                write_canonical_json(value, output);
+            }
+            output.push('}');
+        }
+        Value::Array(array) => {
+            output.push('[');
+            for (index, value) in array.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_canonical_json(value, output);
+            }
+            output.push(']');
+        }
+        scalar => output.push_str(&scalar.to_string()),
+    }
+}
 
 // ============================================================================
 // Public adapter
@@ -153,6 +226,7 @@ impl BedrockBackend {
     #[must_use]
     pub fn with_test_endpoint(self, endpoint_url: &str, region: &str) -> Self {
         let conf = Config::builder()
+            .interceptor(CanonicalJsonInterceptor)
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url(endpoint_url)
             .region(Region::new(region.to_string()))
@@ -201,6 +275,7 @@ impl BedrockBackend {
         read_timeout: std::time::Duration,
     ) -> Self {
         let conf = Config::builder()
+            .interceptor(CanonicalJsonInterceptor)
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url(endpoint_url)
             .region(Region::new(region.to_string()))
@@ -287,7 +362,11 @@ impl ModelBackend for BedrockBackend {
                     .timeout_config(production_timeout_config())
                     .load()
                     .await;
-                Ok::<_, BackendError>(Client::new(&sdk))
+                Ok::<_, BackendError>(Client::from_conf(
+                    aws_sdk_bedrockruntime::config::Builder::from(&sdk)
+                        .interceptor(CanonicalJsonInterceptor)
+                        .build(),
+                ))
             })
             .await?;
 
@@ -896,6 +975,7 @@ mod tests {
     use aws_sdk_bedrockruntime::types::{
         ContentBlock as BedrockContentBlock, ReasoningContentBlock, ReasoningTextBlock,
     };
+    use aws_smithy_runtime_api::client::interceptors::Intercept;
     use serde_json::{Value, json};
     use std::time::Duration;
     use wiremock::matchers::{method, path_regex};
@@ -960,6 +1040,101 @@ mod tests {
         // reach it — `map_model_id` rejects every other name).
         assert_eq!(output_cap_for_model("claude-3-opus"), None);
         assert_eq!(DEFAULT_MAX_TOKENS, 32768);
+    }
+
+    #[test]
+    fn canonical_json_sorts_recursively_and_is_idempotent() {
+        let body = br#"{"z":{"z":null,"a":true},"b":[{"z":2,"a":1},false,"text",1.5],"a":-2}"#;
+        let expected = br#"{"a":-2,"b":[{"a":1,"z":2},false,"text",1.5],"z":{"a":true,"z":null}}"#;
+        let canonical = super::canonical_json_bytes(body).unwrap();
+        assert_eq!(canonical, expected);
+        assert_eq!(super::canonical_json_bytes(&canonical).unwrap(), canonical);
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap(),
+            serde_json::from_slice::<Value>(&canonical).unwrap()
+        );
+    }
+
+    #[test]
+    fn canonical_json_rejects_unparseable_bodies() {
+        for body in [b"not json".as_slice(), b"\xff", b""] {
+            assert_eq!(super::canonical_json_bytes(body), None);
+        }
+    }
+
+    #[test]
+    fn test_clients_attach_exactly_one_canonicalizer() {
+        for backend in [
+            BedrockBackend::new("claude-haiku-5-5")
+                .unwrap()
+                .with_test_endpoint("http://localhost", "us-east-1"),
+            BedrockBackend::new("claude-haiku-5-5")
+                .unwrap()
+                .with_test_endpoint_read_timeout(
+                    "http://localhost",
+                    "us-east-1",
+                    Duration::from_secs(1),
+                ),
+        ] {
+            let interceptors: Vec<_> = backend
+                .client
+                .get()
+                .unwrap()
+                .config()
+                .interceptors()
+                .collect();
+            assert_eq!(interceptors.len(), 1);
+            assert_eq!(interceptors[0].name(), "canonical-json");
+        }
+    }
+
+    #[tokio::test]
+    async fn converse_request_bytes_are_deterministic() {
+        let server = MockServer::start().await;
+        mount_ok(
+            &server,
+            &converse_body(
+                &json!([{"text":"ok"}]),
+                "end_turn",
+                &json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            ),
+        )
+        .await;
+        let backend = backend(&server.uri());
+        let schema =
+            json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
+        let tools = vec![
+            json!({"name":"first","description":"first tool","input_schema":schema}),
+            json!({"name":"second","description":"second tool","input_schema":schema}),
+        ];
+        let messages = vec![Message::Assistant {
+            content: vec![ContentBlock::ToolCall(ToolCallRequest {
+                id: "call-1".into(),
+                name: "first".into(),
+                input: json!({"z":1,"b":2,"a":3,"m":4}),
+            })],
+        }];
+        let request = request(&messages, &tools, Some("system"));
+        for _ in 0..10 {
+            backend.turn(&request).await.unwrap();
+        }
+        let captured = server.received_requests().await.unwrap();
+        assert_eq!(captured.len(), 10);
+        for wire in &captured {
+            assert_eq!(wire.body, captured[0].body);
+            assert_eq!(
+                wire.headers
+                    .get("content-length")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                wire.body.len().to_string()
+            );
+            assert_eq!(super::canonical_json_bytes(&wire.body).unwrap(), wire.body);
+            let raw = std::str::from_utf8(&wire.body).unwrap();
+            assert_eq!(raw.matches(r#"{"additionalProperties":false,"properties":{},"required":[],"type":"object"}"#).count(), 2);
+            assert!(raw.contains(r#""input":{"a":3,"b":2,"m":4,"z":1}"#));
+        }
     }
 
     // ---- small helpers -----------------------------------------------------
@@ -2084,7 +2259,7 @@ mod tests {
     async fn production_path_runs_default_chain_lazily() {
         // No `with_test_endpoint` override: the OnceCell is empty, so the first
         // `turn()` runs the production lazy-load closure (aws-config default
-        // chain + Client::new). We tolerate EITHER outcome: on the credential-
+        // chain + configured client). We tolerate EITHER outcome: on the credential-
         // less gate/dispatch host the call errors (no creds/region); a local
         // lead run with real AWS creds may succeed. Either way the closure
         // lines have executed — that is what this test pins. (It is NOT the
