@@ -45,7 +45,7 @@ CLAIMED_DONE = "Done"
 """The disposition that counts as a claimed Done (talos's ``Done`` disposition)."""
 
 FORWARDED_ENV_KEYS: dict[str, tuple[str, ...]] = {
-    "bedrock": ("TALOS_BEDROCK", "ANTHROPIC_MODEL"),
+    "bedrock": ("TALOS_BEDROCK", "ANTHROPIC_MODEL", "BEDROCK_MODEL", "TALOS_MAX_TOKENS"),
     "ollama": (
         "TALOS_BACKEND",
         "OLLAMA_MODEL",
@@ -61,8 +61,8 @@ FORWARDED_ENV_KEYS: dict[str, tuple[str, ...]] = {
 
 The backend is chosen with talos's own precedence (non-empty ``TALOS_BEDROCK``, then
 ``TALOS_BACKEND=ollama``, else anthropic), so a run never carries another backend's
-credentials. The bedrock set also forwards every ``AWS_*`` key; every extra_env key is
-always forwarded unchanged."""
+credentials. The bedrock set includes ``BEDROCK_MODEL`` and ``TALOS_MAX_TOKENS``
+and also forwards every ``AWS_*`` key; every extra_env key is always forwarded unchanged."""
 
 MEMORY_MODES: tuple[str, ...] = ("off", "annotate", "deny-once", "belief-check")
 """The ``talos run --memory`` values, spelled exactly like the harness ``MemoryMode::as_str``."""

@@ -331,6 +331,12 @@ pub fn prices_for_model(model: &str) -> Option<ModelPrices> {
     // Verified 2026-09-21 against a real somnus run: these rates reproduce
     // its reported $1.1307 from the per-rung token split exactly.
     match model {
+        "amazon.ergo-1.0" | "global.amazon.ergo-1.0" => Some(ModelPrices {
+            input_micros_per_mtok: 1_000_000,
+            output_micros_per_mtok: 3_000_000,
+            cache_read_micros_per_mtok: 30_000,
+            cache_write_micros_per_mtok: 1_250_000,
+        }),
         "claude-sonnet-5" => Some(ModelPrices::anthropic(3_000_000, 15_000_000)),
         "claude-opus-5" | "claude-opus-4-8" => Some(ModelPrices::anthropic(15_000_000, 75_000_000)),
         "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => {
@@ -1376,6 +1382,21 @@ mod pricing_tests {
     /// The table is pinned against a REAL run rather than a price page: this
     /// is the per-rung split somnus reported on 2026-09-21, and the consumer
     /// independently put the run at about $1.13.
+    #[test]
+    fn ergo_global_prices() {
+        for model in ["amazon.ergo-1.0", "global.amazon.ergo-1.0"] {
+            assert_eq!(
+                prices_for_model(model),
+                Some(super::ModelPrices {
+                    input_micros_per_mtok: 1_000_000,
+                    output_micros_per_mtok: 3_000_000,
+                    cache_read_micros_per_mtok: 30_000,
+                    cache_write_micros_per_mtok: 1_250_000,
+                })
+            );
+        }
+    }
+
     #[test]
     fn the_sonnet_table_reproduces_a_measured_run() {
         let prices = prices_for_model("claude-sonnet-5").expect("sonnet is priced");

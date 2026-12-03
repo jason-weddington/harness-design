@@ -25,6 +25,7 @@ from talos_harbor.agent import TalosAgent, build_run_command
 FIXTURES = Path(__file__).parent / "fixtures"
 BASE = "https://artifacts.example.invalid"
 FORWARDED = [
+    "BEDROCK_MODEL",
     "TALOS_BACKEND",
     "TALOS_BEDROCK",
     "ANTHROPIC_API_KEY",
@@ -1243,3 +1244,26 @@ def test_populate_memory_odd_values(tmp_path: Path) -> None:
     memory, talos = memory_of(agent)
     assert memory["memory_degraded"] is None
     assert "error" not in talos
+
+
+def test_ergo_env_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TALOS_BEDROCK", "1")
+    monkeypatch.setenv("BEDROCK_MODEL", "amazon.ergo-1.0")
+    monkeypatch.setenv("TALOS_MAX_TOKENS", "131072")
+    actual = forwarded(tmp_path)
+    for key, value in {
+        "TALOS_BEDROCK": "1",
+        "BEDROCK_MODEL": "amazon.ergo-1.0",
+        "TALOS_MAX_TOKENS": "131072",
+    }.items():
+        assert actual[key] == value
+    monkeypatch.delenv("TALOS_BEDROCK")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    actual = forwarded(tmp_path)
+    assert "BEDROCK_MODEL" not in actual
+    assert "TALOS_MAX_TOKENS" not in actual
+    monkeypatch.setenv("TALOS_BACKEND", "ollama")
+    monkeypatch.setenv("OLLAMA_MODEL", "o")
+    actual = forwarded(tmp_path)
+    assert actual["TALOS_MAX_TOKENS"] == "131072"
+    assert "BEDROCK_MODEL" not in actual

@@ -7,7 +7,7 @@
 //! [`ModelBackend::turn`] call POSTs the SDK's `Converse` operation, awaits
 //! the full JSON response, and translates the Bedrock-native shape into the
 //! normalized types in [`crate::model`]. Converse streaming, prompt caching
-//! (Bedrock `cachePoint`), and eval-example wiring are OUT of scope for v1.
+//! (Bedrock `cachePoint`) are out of scope.
 //!
 //! ## Design pins (don't re-derive — implement as written)
 //!
@@ -27,7 +27,7 @@
 //!   `cargo deny check` stays green with no OpenSSL entry.
 //! - **Model id fixed + restricted at construction.** The canonical model
 //!   name (e.g. `claude-haiku-5-5`) is mapped to a Bedrock cross-region
-//!   inference-profile id for EXACTLY three models; anything else is rejected at construction
+//!   inference-profile id for EXACTLY four models; anything else is rejected at construction
 //!   with `Err` (never a panic), mirroring `build_anthropic_backend`'s
 //!   Result contract.
 //! - **No credential leakage in `Debug`.** [`BedrockBackend`] deliberately
@@ -133,6 +133,17 @@ impl BedrockBackend {
         })
     }
 
+    fn capabilities(&self) -> Capabilities {
+        let multimodal = matches!(
+            self.canonical.as_str(),
+            "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5"
+        );
+        Capabilities {
+            images: multimodal,
+            documents: multimodal,
+        }
+    }
+
     /// Test/construction override (mirrors `AnthropicBackend::with_base_url`):
     /// build a synchronous SDK `Config` with an explicit `endpoint_url`,
     /// dummy static credentials, an explicit region, a ring-rustls HTTP
@@ -234,14 +245,19 @@ impl BedrockBackend {
 pub fn output_cap_for_model(canonical: &str) -> Option<u32> {
     match canonical {
         "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5" => Some(128_000),
+        "amazon.ergo-1.0" => Some(131_072),
         _ => None,
     }
 }
 
 #[async_trait]
 impl ModelBackend for BedrockBackend {
+    fn accepts_images(&self) -> bool {
+        self.capabilities().images
+    }
+
     fn accepts_documents(&self) -> bool {
-        true
+        self.capabilities().documents
     }
 
     /// The published per-model table (see [`output_cap_for_model`]) — a
@@ -278,7 +294,7 @@ impl ModelBackend for BedrockBackend {
         let output = client
             .converse()
             .model_id(self.model_id.clone())
-            .set_messages(Some(build_messages(req)))
+            .set_messages(Some(build_messages(req, self.capabilities())))
             .set_system(
                 req.system
                     .map(|s| vec![SystemContentBlock::Text(s.to_string())]),
@@ -298,9 +314,9 @@ impl ModelBackend for BedrockBackend {
 // ============================================================================
 
 /// Map a canonical model name to its Bedrock inference-profile id for EXACTLY
-/// the three supported models. `None` for anything else (construction
-/// rejects it with `Err`). All three ids are cross-region inference profiles
-/// (`us.` prefix) with no date or `-v1:0` suffix; none of them has been
+/// the four supported models. `None` for anything else (construction
+/// rejects it with `Err`). Claude ids use cross-region inference profiles
+/// (`us.` prefix); Ergo uses the `global.` profile. None has been
 /// verified with a live call yet.
 ///
 /// # Examples
@@ -311,7 +327,10 @@ impl ModelBackend for BedrockBackend {
 ///     map_model_id("claude-haiku-5-5"),
 ///     Some("us.anthropic.claude-haiku-5-5")
 /// );
-/// assert!(map_model_id("claude-haiku-4-5").is_none());
+/// assert_eq!(map_model_id("claude-sonnet-5-5"), Some("us.anthropic.claude-sonnet-5-5"));
+/// assert_eq!(map_model_id("claude-opus-5-5"), Some("us.anthropic.claude-opus-5-5"));
+/// assert_eq!(map_model_id("amazon.ergo-1.0"), Some("global.amazon.ergo-1.0"));
+/// assert!(map_model_id("us.amazon.ergo-1.0").is_none());
 /// ```
 #[must_use]
 pub fn map_model_id(canonical: &str) -> Option<&'static str> {
@@ -319,6 +338,7 @@ pub fn map_model_id(canonical: &str) -> Option<&'static str> {
         "claude-haiku-5-5" => Some("us.anthropic.claude-haiku-5-5"),
         "claude-sonnet-5-5" => Some("us.anthropic.claude-sonnet-5-5"),
         "claude-opus-5-5" => Some("us.anthropic.claude-opus-5-5"),
+        "amazon.ergo-1.0" => Some("global.amazon.ergo-1.0"),
         _ => None,
     }
 }
@@ -349,18 +369,26 @@ fn production_timeout_config() -> TimeoutConfig {
         .build()
 }
 
-/// Map the conversation [`Message`]s into Bedrock `Message`s. Assistant
-/// blocks map in order via [`map_assistant_block`]: `Text` and `ToolCall`
-/// 1:1, signed or redacted `Reasoning` echoed back as `reasoningContent`,
-/// unsigned `Reasoning` dropped — every emitted block keeps its original
-/// position relative to the others.
-fn build_messages(req: &TurnRequest<'_>) -> Vec<BedrockMessage> {
+#[derive(Clone, Copy)]
+struct Capabilities {
+    images: bool,
+    documents: bool,
+}
+
+/// Map conversation messages, preserving assistant block order and applying
+/// the selected model's attachment capabilities to user blocks.
+fn build_messages(req: &TurnRequest<'_>, capabilities: Capabilities) -> Vec<BedrockMessage> {
     req.messages
         .iter()
         .map(|m| match m {
             Message::User { content } => BedrockMessage::builder()
                 .role(ConversationRole::User)
-                .set_content(Some(content.iter().map(map_user_block).collect()))
+                .set_content(Some(
+                    content
+                        .iter()
+                        .map(|b| map_user_block(b, capabilities))
+                        .collect(),
+                ))
                 .build()
                 .expect("bedrock user message requires a role"),
             Message::Assistant { content } => BedrockMessage::builder()
@@ -375,7 +403,7 @@ fn build_messages(req: &TurnRequest<'_>) -> Vec<BedrockMessage> {
 }
 
 /// Map a user-lane [`UserBlock`] to a Bedrock `ContentBlock`.
-fn map_user_block(b: &UserBlock) -> BedrockContentBlock {
+fn map_user_block(b: &UserBlock, capabilities: Capabilities) -> BedrockContentBlock {
     match b {
         UserBlock::Text(t) => BedrockContentBlock::Text(t.clone()),
         UserBlock::ToolResult {
@@ -390,10 +418,24 @@ fn map_user_block(b: &UserBlock) -> BedrockContentBlock {
                 builder = builder.content(ToolResultContentBlock::Text(content.clone()));
             }
             for image in images {
-                builder = builder.content(bedrock_image(image));
+                builder = builder.content(if capabilities.images {
+                    bedrock_image(image)
+                } else {
+                    ToolResultContentBlock::Text(format!(
+                        "[image omitted: model does not accept images ({})]",
+                        image.media_type
+                    ))
+                });
             }
             for document in documents {
-                builder = builder.content(bedrock_document(document));
+                if capabilities.documents {
+                    builder = builder.content(bedrock_document(document));
+                } else if content.is_empty() {
+                    builder = builder.content(ToolResultContentBlock::Text(format!(
+                        "[document omitted: model does not accept documents ({})]",
+                        document.media_type
+                    )));
+                }
             }
             BedrockContentBlock::ToolResult(
                 builder
@@ -861,11 +903,29 @@ mod tests {
 
     // ---- output cap: the per-model table -----------------------------------
 
-    /// Every table arm — the three models construction accepts, plus the
+    /// Every table arm — the four models construction accepts, plus the
     /// `None` arm the pure fn carries defensively (unreachable through
     /// `BedrockBackend::new`, which rejects the unmapped names).
     #[test]
     fn output_cap_for_model_pins_every_arm() {
+        assert_eq!(
+            map_model_id("amazon.ergo-1.0"),
+            Some("global.amazon.ergo-1.0")
+        );
+        assert_eq!(map_model_id("us.amazon.ergo-1.0"), None);
+        assert_eq!(map_model_id("claude-haiku-4-5"), None);
+        assert_eq!(map_model_id(""), None);
+        for name in [
+            "amazon.ergo-1.0",
+            "claude-haiku-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+        ] {
+            let backend = BedrockBackend::new(name).unwrap();
+            assert_eq!(backend.accepts_images(), name != "amazon.ergo-1.0");
+            assert_eq!(backend.accepts_documents(), name != "amazon.ergo-1.0");
+        }
+        assert_eq!(output_cap_for_model("amazon.ergo-1.0"), Some(131_072));
         assert_eq!(output_cap_for_model("claude-haiku-5-5"), Some(128_000));
         assert_eq!(output_cap_for_model("claude-sonnet-5-5"), Some(128_000));
         assert_eq!(output_cap_for_model("claude-opus-5-5"), Some(128_000));
@@ -881,6 +941,7 @@ mod tests {
     #[test]
     fn bedrock_backend_output_cap_uses_the_table() {
         for (canonical, cap) in [
+            ("amazon.ergo-1.0", 131_072),
             ("claude-haiku-5-5", 128_000),
             ("claude-sonnet-5-5", 128_000),
             ("claude-opus-5-5", 128_000),
@@ -955,6 +1016,78 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn attachment_capabilities_gate_the_converse_wire() {
+        use crate::model::{ToolDocument, ToolImage};
+        for canonical in ["amazon.ergo-1.0", "claude-sonnet-5-5"] {
+            for document in [false, true] {
+                let server = MockServer::start().await;
+                mount_ok(
+                    &server,
+                    &converse_body(
+                        &json!([{"text": "done"}]),
+                        "end_turn",
+                        &json!({"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}),
+                    ),
+                )
+                .await;
+                let backend = BedrockBackend::new(canonical)
+                    .unwrap()
+                    .with_test_endpoint(&server.uri(), "us-east-1");
+                let messages = vec![Message::User {
+                    content: vec![UserBlock::ToolResult {
+                        call_id: "call".into(),
+                        content: if document { String::new() } else { "ok".into() },
+                        is_error: false,
+                        images: if document {
+                            vec![]
+                        } else {
+                            vec![ToolImage {
+                                media_type: "image/png".into(),
+                                data: "c2VjcmV0".into(),
+                            }]
+                        },
+                        documents: if document {
+                            vec![ToolDocument {
+                                media_type: "application/pdf".into(),
+                                data: "c2VjcmV0".into(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    }],
+                }];
+                backend.turn(&request(&messages, &[], None)).await.unwrap();
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1);
+                let request = &requests[0];
+                let expected_id = map_model_id(canonical).unwrap();
+                assert_eq!(request.url.path(), format!("/model/{expected_id}/converse"));
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let parts = &body["messages"][0]["content"][0]["toolResult"]["content"];
+                if canonical == "amazon.ergo-1.0" {
+                    assert_eq!(
+                        *parts,
+                        if document {
+                            json!([{"text": "[document omitted: model does not accept documents (application/pdf)]"}])
+                        } else {
+                            json!([{"text": "ok"}, {"text": "[image omitted: model does not accept images (image/png)]"}])
+                        }
+                    );
+                    let raw = String::from_utf8(request.body.clone()).unwrap();
+                    assert!(!raw.contains("c2VjcmV0"));
+                    assert!(!raw.contains("secret"));
+                    assert!(!raw.contains("\"image\""));
+                    assert!(!raw.contains("\"document\""));
+                } else if document {
+                    assert!(parts[0].get("document").is_some());
+                } else {
+                    assert!(parts[1].get("image").is_some());
+                }
+            }
+        }
     }
 
     async fn mount_err(server: &MockServer, status: u16, errortype: &str, body: &str) {
@@ -1056,7 +1189,14 @@ mod tests {
     // ---- model-id map ------------------------------------------------------
 
     #[test]
-    fn map_model_id_three_known_and_rejects_unknown() {
+    fn map_model_id_four_known_and_rejects_unknown() {
+        assert_eq!(
+            map_model_id("amazon.ergo-1.0"),
+            Some("global.amazon.ergo-1.0")
+        );
+        assert_eq!(map_model_id("us.amazon.ergo-1.0"), None);
+        assert_eq!(map_model_id("claude-haiku-4-5"), None);
+        assert_eq!(map_model_id(""), None);
         assert_eq!(
             map_model_id("claude-haiku-5-5"),
             Some("us.anthropic.claude-haiku-5-5")
@@ -2046,16 +2186,22 @@ mod image_tests {
     #[test]
     fn images_decode_to_bedrock_and_degrade_without_payload_text() {
         for media in crate::model::IMAGE_MEDIA_TYPES {
-            let block = map_user_block(&UserBlock::ToolResult {
-                documents: Vec::new(),
-                call_id: "a".into(),
-                content: "text".into(),
-                is_error: false,
-                images: vec![crate::model::ToolImage {
-                    media_type: media.into(),
-                    data: "eA==".into(),
-                }],
-            });
+            let block = map_user_block(
+                &UserBlock::ToolResult {
+                    documents: Vec::new(),
+                    call_id: "a".into(),
+                    content: "text".into(),
+                    is_error: false,
+                    images: vec![crate::model::ToolImage {
+                        media_type: media.into(),
+                        data: "eA==".into(),
+                    }],
+                },
+                Capabilities {
+                    images: true,
+                    documents: true,
+                },
+            );
             let BedrockContentBlock::ToolResult(result) = block else {
                 panic!("tool result")
             };
@@ -2083,16 +2229,22 @@ mod image_tests {
             );
             assert!(!text.contains(data));
         }
-        let block = map_user_block(&UserBlock::ToolResult {
-            documents: Vec::new(),
-            call_id: "a".into(),
-            content: String::new(),
-            is_error: false,
-            images: vec![crate::model::ToolImage {
-                media_type: "image/png".into(),
-                data: "eA==".into(),
-            }],
-        });
+        let block = map_user_block(
+            &UserBlock::ToolResult {
+                documents: Vec::new(),
+                call_id: "a".into(),
+                content: String::new(),
+                is_error: false,
+                images: vec![crate::model::ToolImage {
+                    media_type: "image/png".into(),
+                    data: "eA==".into(),
+                }],
+            },
+            Capabilities {
+                images: true,
+                documents: true,
+            },
+        );
         let BedrockContentBlock::ToolResult(result) = block else {
             panic!("tool result")
         };
@@ -2129,13 +2281,19 @@ mod document_tests {
             media_type: "application/pdf".into(),
             data: "eA==".into(),
         };
-        let block = map_user_block(&UserBlock::ToolResult {
-            call_id: "c".into(),
-            content: String::new(),
-            is_error: false,
-            images: vec![],
-            documents: vec![document.clone()],
-        });
+        let block = map_user_block(
+            &UserBlock::ToolResult {
+                call_id: "c".into(),
+                content: String::new(),
+                is_error: false,
+                images: vec![],
+                documents: vec![document.clone()],
+            },
+            Capabilities {
+                images: true,
+                documents: true,
+            },
+        );
         let BedrockContentBlock::ToolResult(result) = block else {
             panic!("tool result")
         };

@@ -351,7 +351,7 @@ pub struct TrialEnv {
 /// trial loop runs zero times, so neither the factory nor the backend is
 /// touched in that case.
 ///
-/// A thin delegate over [`run_eval_with_transcripts`] with transcripts off
+/// A thin delegate over [`run_eval_with_transcripts`] with no max-tokens override and transcripts off
 /// (`None`) — every [`TrialResult::transcript_path`] is `None`.
 ///
 /// # Panics
@@ -377,6 +377,7 @@ pub async fn run_eval(
         max_iterations,
         compact_threshold_pct,
         None,
+        None,
         on_trial,
     )
     .await
@@ -394,7 +395,8 @@ pub struct EvalTranscripts {
     pub label: String,
 }
 
-/// Same as [`run_eval`], with an extra opt-in transcript sink. `run_eval` is
+/// Same as [`run_eval`], with an optional max-tokens override applied via
+/// [`RunConfig::with_max_tokens`] and an opt-in transcript sink. `run_eval` is
 /// a one-line delegate to this function with `transcripts: None` — see the
 /// module docs on [`run_eval`] for the full trial-loop contract (per-trial
 /// isolation, holdout re-gate, `on_trial` callback timing).
@@ -420,6 +422,7 @@ pub async fn run_eval_with_transcripts(
     k: u32,
     max_iterations: u32,
     compact_threshold_pct: u64,
+    max_tokens: Option<u32>,
     transcripts: Option<&EvalTranscripts>,
     mut on_trial: impl FnMut(&TrialResult),
 ) -> EvalReport {
@@ -431,6 +434,9 @@ pub async fn run_eval_with_transcripts(
         // (flag-shaped env > TALOS_COMPACT_THRESHOLD_PCT > default).
         let mut config = RunConfig::new(task.task.clone(), max_iterations)
             .with_compact_threshold_pct(compact_threshold_pct);
+        if let Some(n) = max_tokens {
+            config = config.with_max_tokens(n);
+        }
         if let Some(checks) = env.checks.clone() {
             config = config.with_checks(checks);
         }
@@ -998,6 +1004,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn max_tokens_override_reaches_every_trial() {
+        for override_value in [Some(64_000), None] {
+            let backend = MockBackend::from_turns(vec![finish_done_turn()]);
+            let expected = override_value.unwrap_or_else(|| {
+                crate::model::ModelBackend::output_cap(&backend, None).max_tokens
+            });
+            run_eval_with_transcripts(
+                &finish_task(),
+                &backend,
+                echo_finish_env,
+                1,
+                10,
+                COMPACT_THRESHOLD_PCT,
+                override_value,
+                None,
+                |_| {},
+            )
+            .await;
+            assert_eq!(backend.params_seen(), vec![expected]);
+        }
+    }
+
+    #[tokio::test]
     async fn run_eval_with_transcripts_writes_one_file_per_trial() {
         let k: u32 = 2;
         let script: Vec<AssistantTurn> = (0..k).map(|_| finish_done_turn()).collect();
@@ -1016,6 +1045,7 @@ mod tests {
             k,
             10,
             COMPACT_THRESHOLD_PCT,
+            None,
             Some(&transcripts),
             |_| {},
         )

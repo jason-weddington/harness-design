@@ -9,15 +9,17 @@
 //! fixture prints its own [`EvalReport`] before the next fixture starts. A
 //! single one-line-per-fixture summary is printed at the end.
 //!
-//! It talks to the live Anthropic API and shells out to `cargo`, so it is **not**
-//! wired into the quality gates (the build host has no API key). The gates only
-//! verify that this file *compiles*; run it by hand:
+//! It talks to live model APIs and shells out to `cargo`, so it is **not**
+//! run live in the quality gates (the build host has no API key). Offline
+//! constructor tests run with `cargo test --example coding_eval`; run live by hand:
 //!
 //! ```text
 //! # Anthropic (default backend)
 //! ANTHROPIC_API_KEY=sk-... cargo run --example coding_eval
 //! ANTHROPIC_API_KEY=sk-... ANTHROPIC_MODEL=claude-sonnet-5 CODING_EVAL_K=5 \
 //!   cargo run --example coding_eval
+//! # Bedrock (AWS credentials and region use the standard provider chain)
+//! EVAL_BACKEND=bedrock BEDROCK_MODEL=amazon.ergo-1.0 cargo run --example coding_eval
 //! # Ollama cloud (GLM-5.3)
 //! EVAL_BACKEND=ollama OLLAMA_BASE_URL=https://ollama.com OLLAMA_MODEL=glm-5.3:cloud \
 //!   cargo run --example coding_eval
@@ -28,7 +30,11 @@
 //! ```
 //!
 //! Environment:
-//! - `EVAL_BACKEND`          (optional) — `anthropic` (default) or `ollama`.
+//! - `EVAL_BACKEND`          (optional) — `anthropic` (default), `ollama` or `bedrock`.
+//! - `BEDROCK_MODEL` (optional) — e.g. `amazon.ergo-1.0`; trimmed non-empty
+//!   overrides `ANTHROPIC_MODEL`, then defaults to `claude-haiku-5-5`.
+//! - `TALOS_MAX_TOKENS` (optional) — positive output token cap for every trial;
+//!   unset, empty or whitespace-only uses backend resolution.
 //! - `ANTHROPIC_API_KEY`     (required for anthropic) — passed to the backend.
 //! - `ANTHROPIC_MODEL`       (optional) — defaults to `claude-haiku-4-5`.
 //! - `OLLAMA_MODEL`          (required for ollama) — e.g. `glm-5.3:cloud`,
@@ -92,6 +98,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use harness::anthropic::AnthropicBackend;
+use harness::bedrock::BedrockBackend;
 use harness::engine::{LoopOutcome, RunStats};
 use harness::eval::{
     EvalReport, EvalTranscripts, TrialResult, coding_fix_task_with, discover_fixtures,
@@ -109,6 +116,7 @@ const DEFAULT_MODEL: &str = "claude-haiku-4-5";
 enum Backend {
     Anthropic(AnthropicBackend),
     Ollama(OllamaBackend),
+    Bedrock(BedrockBackend),
 }
 
 #[async_trait]
@@ -116,7 +124,24 @@ impl ModelBackend for Backend {
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
         match self {
             Backend::Anthropic(b) => b.turn(req).await,
+            Backend::Bedrock(b) => b.turn(req).await,
             Backend::Ollama(b) => b.turn(req).await,
+        }
+    }
+
+    fn accepts_images(&self) -> bool {
+        match self {
+            Self::Anthropic(b) => b.accepts_images(),
+            Self::Bedrock(b) => b.accepts_images(),
+            Self::Ollama(b) => b.accepts_images(),
+        }
+    }
+
+    fn accepts_documents(&self) -> bool {
+        match self {
+            Self::Anthropic(b) => b.accepts_documents(),
+            Self::Bedrock(b) => b.accepts_documents(),
+            Self::Ollama(b) => b.accepts_documents(),
         }
     }
 
@@ -127,6 +152,7 @@ impl ModelBackend for Backend {
     fn output_cap(&self, prompt_tokens: Option<u32>) -> OutputCapResolution {
         match self {
             Backend::Anthropic(b) => b.output_cap(prompt_tokens),
+            Backend::Bedrock(b) => b.output_cap(prompt_tokens),
             Backend::Ollama(b) => b.output_cap(prompt_tokens),
         }
     }
@@ -137,6 +163,7 @@ impl ModelBackend for Backend {
     fn context_limit(&self) -> Option<u32> {
         match self {
             Backend::Anthropic(b) => b.context_limit(),
+            Backend::Bedrock(b) => b.context_limit(),
             Backend::Ollama(b) => b.context_limit(),
         }
     }
@@ -145,22 +172,22 @@ impl ModelBackend for Backend {
 /// Build the backend from the environment (see the module docs for the
 /// variables). Returns the backend plus a human-readable description line for
 /// the run header — model, endpoint, and the knobs that affect comparability.
-async fn backend_from_env() -> (Backend, String) {
-    match env::var("EVAL_BACKEND").as_deref() {
-        Ok("ollama") => {
-            let model = env::var("OLLAMA_MODEL")
-                .expect("OLLAMA_MODEL must be set when EVAL_BACKEND=ollama");
+async fn backend_from(env: &impl Fn(&str) -> Option<String>) -> (Backend, String) {
+    match env("EVAL_BACKEND").as_deref() {
+        Some("ollama") => {
+            let model =
+                env("OLLAMA_MODEL").expect("OLLAMA_MODEL must be set when EVAL_BACKEND=ollama");
             let base_url =
-                env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+                env("OLLAMA_BASE_URL").unwrap_or_else(|| "http://localhost:11434".into());
 
             // OLLAMA_API_KEY is hoisted ABOVE num_ctx resolution so its value
             // can be forwarded to the /api/show probe.
-            let api_key: Option<String> = env::var("OLLAMA_API_KEY").ok().filter(|s| !s.is_empty());
+            let api_key: Option<String> = env("OLLAMA_API_KEY").filter(|s| !s.is_empty());
 
             // `OLLAMA_THINK` is parsed BEFORE num_ctx resolution so an
             // invalid value panics before any HTTP request — the same
             // ordering guarantee talos has.
-            let think = env::var("OLLAMA_THINK").ok().map(|v| match v.as_str() {
+            let think = env("OLLAMA_THINK").map(|v| match v.as_str() {
                 "off" => ThinkLevel::Off,
                 "on" => ThinkLevel::On,
                 "low" => ThinkLevel::Low,
@@ -178,7 +205,7 @@ async fn backend_from_env() -> (Backend, String) {
                 &base_url,
                 &model,
                 api_key.as_deref(),
-                env::var("OLLAMA_NUM_CTX").ok().as_deref(),
+                env("OLLAMA_NUM_CTX").as_deref(),
             )
             .await
             .unwrap_or_else(|e| panic!("{e}"));
@@ -199,22 +226,43 @@ async fn backend_from_env() -> (Backend, String) {
             let desc = format!(
                 "ollama `{model}` @ {base_url} ({}, think={})",
                 num_ctx.desc,
-                env::var("OLLAMA_THINK").unwrap_or_else(|_| "unset".into()),
+                env("OLLAMA_THINK").unwrap_or_else(|| "unset".into()),
             );
             (Backend::Ollama(backend), desc)
         }
-        Ok("anthropic") | Err(_) => {
-            let api_key = env::var("ANTHROPIC_API_KEY")
-                .expect("ANTHROPIC_API_KEY must be set in the environment");
-            let model = env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        Some("bedrock") => {
+            let model = env("BEDROCK_MODEL")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| env("ANTHROPIC_MODEL"))
+                .unwrap_or_else(|| "claude-haiku-5-5".into());
+            let backend = BedrockBackend::new(&model).unwrap_or_else(|e| panic!("{e}"));
+            (Backend::Bedrock(backend), format!("bedrock `{model}`"))
+        }
+        Some("anthropic") | None => {
+            let api_key =
+                env("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY must be set in the environment");
+            let model = env("ANTHROPIC_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string());
             let desc = format!("anthropic `{model}`");
             (
                 Backend::Anthropic(AnthropicBackend::new(&model, api_key)),
                 desc,
             )
         }
-        Ok(other) => panic!("EVAL_BACKEND must be `anthropic` or `ollama`, got `{other}`"),
+        Some(other) => {
+            panic!("EVAL_BACKEND must be `anthropic`, `ollama` or `bedrock`, got `{other}`")
+        }
     }
+}
+
+/// Explicit output cap override for every trial.
+fn resolve_max_tokens(raw: Option<&str>) -> Option<u32> {
+    raw.map(str::trim).filter(|v| !v.is_empty()).map(|v| {
+        v.parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| panic!("TALOS_MAX_TOKENS must be a positive u32, got `{v}`"))
+    })
 }
 
 /// Default trial count when `CODING_EVAL_K` is not set (env-overridable).
@@ -281,7 +329,7 @@ fn resolve_compact_threshold_pct() -> u64 {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (backend, backend_desc) = backend_from_env().await;
+    let (backend, backend_desc) = backend_from(&|k| env::var(k).ok()).await;
     let k = env_u32("CODING_EVAL_K", DEFAULT_K);
     let max_iterations = env_u32("CODING_EVAL_MAX_ITERATIONS", DEFAULT_MAX_ITERATIONS);
     // Test-first guidance is ON by default, matching what talos dispatch ships.
@@ -299,6 +347,7 @@ async fn main() {
     // The compaction A/B knob, resolved ONCE for the whole run so every
     // fixture and trial in this invocation runs the same arm.
     let compact_threshold_pct = resolve_compact_threshold_pct();
+    let max_tokens = resolve_max_tokens(env::var("TALOS_MAX_TOKENS").ok().as_deref());
     // Empty string is treated as "unset" — the shell's `VAR= cmd` idiom clears
     // the narrow-to-one-fixture override.
     let fixture_filter = env::var("CODING_EVAL_FIXTURE")
@@ -369,6 +418,7 @@ async fn main() {
             k,
             max_iterations,
             compact_threshold_pct,
+            max_tokens,
             transcripts.as_ref(),
             |trial: &TrialResult| {
                 let mut line = format!(
@@ -533,5 +583,109 @@ fn outcome_one_liner(outcome: &LoopOutcome) -> String {
         LoopOutcome::MaxIterations => "MaxIterations".to_string(),
         LoopOutcome::BudgetExhausted { summary } => format!("BudgetExhausted — {summary}"),
         LoopOutcome::BackendError(err) => format!("BackendError — {err:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness::model::MaxTokensSource;
+
+    #[tokio::test]
+    async fn bedrock_resolution_and_capabilities() {
+        for (extra, expected) in [
+            (
+                vec![
+                    ("BEDROCK_MODEL", " amazon.ergo-1.0 "),
+                    ("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+                ],
+                "amazon.ergo-1.0",
+            ),
+            (
+                vec![
+                    ("BEDROCK_MODEL", "  "),
+                    ("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+                ],
+                "claude-sonnet-5-5",
+            ),
+            (vec![], "claude-haiku-5-5"),
+        ] {
+            let env = |key: &str| {
+                if key == "EVAL_BACKEND" {
+                    return Some("bedrock".into());
+                }
+                extra
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            };
+            let (backend, desc) = backend_from(&env).await;
+            assert!(matches!(backend, Backend::Bedrock(_)));
+            assert!(desc.contains(expected));
+            assert_eq!(backend.accepts_images(), expected != "amazon.ergo-1.0");
+            assert_eq!(backend.accepts_documents(), expected != "amazon.ergo-1.0");
+            assert_eq!(backend.context_limit(), None);
+            assert_eq!(
+                backend.output_cap(None),
+                OutputCapResolution {
+                    max_tokens: if expected == "amazon.ergo-1.0" {
+                        131_072
+                    } else {
+                        128_000
+                    },
+                    source: MaxTokensSource::Table,
+                }
+            );
+        }
+        let vision = Backend::Ollama(
+            OllamaBackend::new("vision", "http://localhost:11434").with_vision(true),
+        );
+        assert!(vision.accepts_images());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "bedrock")]
+    async fn unknown_backend() {
+        backend_from(&|_| Some("unknown".into())).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "us.amazon.ergo-1.0")]
+    async fn unsupported_bedrock_model() {
+        backend_from(&|k| {
+            Some(
+                if k == "EVAL_BACKEND" {
+                    "bedrock"
+                } else {
+                    "us.amazon.ergo-1.0"
+                }
+                .into(),
+            )
+        })
+        .await;
+    }
+
+    #[test]
+    fn max_tokens_resolution() {
+        for raw in [None, Some(""), Some("  ")] {
+            assert_eq!(resolve_max_tokens(raw), None);
+        }
+        assert_eq!(resolve_max_tokens(Some(" 64000 ")), Some(64000));
+    }
+
+    #[test]
+    #[should_panic(expected = "TALOS_MAX_TOKENS")]
+    fn zero_tokens() {
+        resolve_max_tokens(Some("0"));
+    }
+    #[test]
+    #[should_panic(expected = "TALOS_MAX_TOKENS")]
+    fn negative_tokens() {
+        resolve_max_tokens(Some("-1"));
+    }
+    #[test]
+    #[should_panic(expected = "TALOS_MAX_TOKENS")]
+    fn garbage_tokens() {
+        resolve_max_tokens(Some("abc"));
     }
 }

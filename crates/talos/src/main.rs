@@ -201,12 +201,13 @@
 //!
 //! ## Environment variables
 //!
+//! - `BEDROCK_MODEL` — Bedrock canonical model override, including `amazon.ergo-1.0`; takes precedence over `ANTHROPIC_MODEL`.
 //! - `TALOS_BEDROCK` — when set to a non-empty (after `.trim()`) value,
 //!   selects the AWS Bedrock backend (Converse API) AHEAD of `TALOS_BACKEND`
 //!   / `ANTHROPIC_*` / `OLLAMA_*`; unset/empty/whitespace-only falls through.
 //!   Credentials AND region resolve via the standard AWS chain (env/profile
 //!   /SSO/IMDS — no keys in source). Only `claude-haiku-5-5` /
-//!   `claude-sonnet-5-5` / `claude-opus-5-5` (via `ANTHROPIC_MODEL`) are mapped.
+//!   `claude-sonnet-5-5` / `claude-opus-5-5` / `amazon.ergo-1.0` are mapped.
 //! - `TALOS_BACKEND` — `anthropic` (default when unset) | `ollama`
 //! - `ANTHROPIC_API_KEY` — required for anthropic
 //! - `ANTHROPIC_MODEL` — optional; default `claude-haiku-4-5` (anthropic) / `claude-haiku-5-5` (bedrock)
@@ -1464,7 +1465,7 @@ async fn build_ollama_backend(
 
 /// Build a [`BedrockBackend`] from the injected environment accessor.
 ///
-/// Reads `ANTHROPIC_MODEL` (default `claude-haiku-5-5`; the anthropic backend's default differs),
+/// Reads trimmed non-empty `BEDROCK_MODEL`, then `ANTHROPIC_MODEL` (default `claude-haiku-5-5`; the anthropic backend's default differs),
 /// maps it to the Bedrock inference-profile id
 /// (returning `Err` on an unmapped model), constructs the backend, and
 /// records the CANONICAL model name (e.g. `claude-haiku-5-5` — NOT the
@@ -1477,7 +1478,11 @@ async fn build_ollama_backend(
 fn build_bedrock_backend(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Backend, BackendSettings), String> {
-    let canonical = env("ANTHROPIC_MODEL").unwrap_or_else(|| "claude-haiku-5-5".to_string());
+    let canonical = env("BEDROCK_MODEL")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("ANTHROPIC_MODEL"))
+        .unwrap_or_else(|| "claude-haiku-5-5".to_string());
     let backend = BedrockBackend::new(&canonical)?;
     Ok((
         Backend::Bedrock(backend),
@@ -1509,8 +1514,9 @@ fn build_bedrock_backend(
 /// Returns `Err(message)` — never panics — for:
 /// - `TALOS_BACKEND` set to anything other than `"anthropic"` / `"ollama"`
 /// - Missing required provider vars (`ANTHROPIC_API_KEY`, `OLLAMA_MODEL`)
-/// - `ANTHROPIC_MODEL` set to a model `TALOS_BEDROCK` cannot map (only
-///   `claude-haiku-5-5` / `claude-sonnet-5-5` / `claude-opus-5-5`)
+/// - `BEDROCK_MODEL` (or fallback `ANTHROPIC_MODEL`) set to an unmapped model
+///   (supported: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`,
+///   `amazon.ergo-1.0`)
 /// - `OLLAMA_THINK` outside the accepted set
 /// - `OLLAMA_NUM_CTX` present (non-empty) but unparsable as `u32`
 /// - a `POST /api/show` probe failure for a local (`localhost`/`127.0.0.1`)
@@ -2541,13 +2547,13 @@ mod tests {
     use super::{
         Backend, DEFAULT_TOKEN_BUDGET, DEFAULT_WALL_CLOCK_SECS, MAX_REPORT_NAMES, PruneReport,
         RalphSummary, RunConfig, RunMode, RunSummary, SECS_PER_DAY, backend_from_env,
-        build_checks_runner, build_ralph_summary, build_run_summary, exit_code, load_answer_schema,
-        make_run_seed, num_ctx_source_for_record, num_ctx_stderr_line, outcome_str,
-        prune_report_json, prune_state_root, ralph_exit_code, ralph_terminal_str,
-        resolve_compact_threshold_pct, resolve_max_tokens, resolve_ralph_wall_clock_secs,
-        resolve_state_retention_days, resolve_token_budget, resolve_transcript_path,
-        resolve_wall_clock_secs, stamp_max_tokens, touch_dir_mtime, transcript_label,
-        validate_mode_flags, with_flagged_max_tokens, write_ralph_error_detail,
+        build_bedrock_backend, build_checks_runner, build_ralph_summary, build_run_summary,
+        exit_code, load_answer_schema, make_run_seed, num_ctx_source_for_record,
+        num_ctx_stderr_line, outcome_str, prune_report_json, prune_state_root, ralph_exit_code,
+        ralph_terminal_str, resolve_compact_threshold_pct, resolve_max_tokens,
+        resolve_ralph_wall_clock_secs, resolve_state_retention_days, resolve_token_budget,
+        resolve_transcript_path, resolve_wall_clock_secs, stamp_max_tokens, touch_dir_mtime,
+        transcript_label, validate_mode_flags, with_flagged_max_tokens, write_ralph_error_detail,
     };
     use super::{
         mcp_connect_failed_stderr_line, mcp_token_env_var, parse_mcp_flag, resolve_mcp_servers,
@@ -2627,6 +2633,9 @@ mod tests {
     /// and must not clobber the existing `output_cap` forward while doing it.
     #[test]
     fn backend_dispatch_forwards_attachment_capabilities() {
+        let ergo = Backend::Bedrock(BedrockBackend::new("amazon.ergo-1.0").unwrap());
+        assert!(!ergo.accepts_images());
+        assert!(!ergo.accepts_documents());
         let anthropic = Backend::Anthropic(AnthropicBackend::new("claude-haiku-4-5", "k"));
         let bedrock = Backend::Bedrock(BedrockBackend::new("claude-sonnet-5-5").unwrap());
         let ollama = Backend::Ollama(OllamaBackend::new("m", "http://localhost:11434"));
@@ -3421,6 +3430,39 @@ mod tests {
                 keep_alive: None,
             }
         );
+    }
+
+    #[test]
+    fn bedrock_model_override_precedence() {
+        for value in ["amazon.ergo-1.0", " amazon.ergo-1.0 "] {
+            let (backend, settings) = build_bedrock_backend(&env_with(&[
+                ("BEDROCK_MODEL", value),
+                ("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+            ]))
+            .unwrap();
+            assert!(matches!(backend, Backend::Bedrock(_)));
+            assert!(!backend.accepts_images());
+            assert!(!backend.accepts_documents());
+            assert_eq!(settings.model, "amazon.ergo-1.0");
+            assert_eq!(settings.model_label(), "bedrock:amazon.ergo-1.0");
+        }
+        for value in ["", "   "] {
+            let (_, settings) = build_bedrock_backend(&env_with(&[
+                ("BEDROCK_MODEL", value),
+                ("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+            ]))
+            .unwrap();
+            assert_eq!(settings.model, "claude-sonnet-5-5");
+            let (_, settings) =
+                build_bedrock_backend(&env_with(&[("BEDROCK_MODEL", value)])).unwrap();
+            assert_eq!(settings.model, "claude-haiku-5-5");
+        }
+        let Err(error) =
+            build_bedrock_backend(&env_with(&[("BEDROCK_MODEL", "us.amazon.ergo-1.0")]))
+        else {
+            panic!("unsupported profile must fail");
+        };
+        assert!(error.contains("us.amazon.ergo-1.0"));
     }
 
     // ---- TALOS_BEDROCK precedence ----------------------------------------
