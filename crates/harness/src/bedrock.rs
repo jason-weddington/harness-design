@@ -3,13 +3,10 @@
 //!
 //! ## Scope
 //!
-//! Non-streaming Converse API only (this slice). A single
-//! [`ModelBackend::turn`] call POSTs the SDK's `Converse` operation, awaits
-//! the full JSON response, and translates the Bedrock-native shape into the
-//! normalized types in [`crate::model`]. Converse streaming and explicit prompt caching
-//! (Bedrock `cachePoint`) are out of scope. `Document::Object` uses a
-//! `HashMap`, while implicit prompt-cache keys are byte-exact: request JSON
-//! is recursively canonicalized before signing to preserve cache reuse.
+//! Buffered turns use Converse. Streaming turns use `ConverseStream` and report
+//! text and reasoning fragments as they arrive. Both operations canonicalize
+//! request JSON before signing because implicit caching is sensitive to tool
+//! schema key order. Claude effort can be set per request or on the backend.
 //!
 //! ## Design pins (don't re-derive — implement as written)
 //!
@@ -17,7 +14,7 @@
 //!   credentials and region via the standard AWS chain
 //!   (`aws-config` default provider — env/profile/SSO/IMDS) with NO static
 //!   keys in code. The credential/region load is inherently async (SSO/IMDS
-//!   do async I/O), so it is deferred to the first `turn()` via a lazy
+//!   do async I/O), so it is deferred to the first draw via a lazy
 //!   [`tokio::sync::OnceCell`]; [`BedrockBackend::new`] stays synchronous so
 //!   `backend_from_env` (and its sync unit tests) never go async.
 //! - **rustls (ring), not OpenSSL.** The AWS SDK defaults to `aws-lc-sys`
@@ -70,15 +67,20 @@
 //! reasoning round-trip smoke) for the lead to run
 //! post-merge with `AWS_PROFILE=gritmile-bedrock-test`.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use aws_sdk_bedrockruntime::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_bedrockruntime::error::SdkError;
+use aws_sdk_bedrockruntime::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_bedrockruntime::operation::converse::ConverseError;
+use aws_sdk_bedrockruntime::operation::converse_stream::ConverseStreamError;
+use aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError;
 use aws_sdk_bedrockruntime::types::{
-    ContentBlock as BedrockContentBlock, ConversationRole, InferenceConfiguration,
-    Message as BedrockMessage, ReasoningContentBlock, ReasoningTextBlock,
-    StopReason as BedrockStopReason, SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema,
-    ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
+    ContentBlock as BedrockContentBlock, ContentBlockDelta, ContentBlockStart, ConversationRole,
+    ConverseStreamOutput, InferenceConfiguration, Message as BedrockMessage, ReasoningContentBlock,
+    ReasoningContentBlockDelta, ReasoningTextBlock, StopReason as BedrockStopReason,
+    SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
+    ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
 };
 use aws_sdk_bedrockruntime::{Client, Config};
 use aws_smithy_http_client::Builder as HttpClientBuilder;
@@ -96,8 +98,9 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::model::{
-    AssistantTurn, BackendError, ContentBlock, Message, ModelBackend, StopReason, TerminalKind,
-    ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
+    AssistantTurn, BackendError, CancelSignal, ContentBlock, Effort, Message, ModelBackend,
+    StopReason, StreamDelta, TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage,
+    UserBlock,
 };
 
 #[derive(Debug)]
@@ -169,10 +172,10 @@ fn write_canonical_json(value: &Value, output: &mut String) {
 // Public adapter
 // ============================================================================
 
-/// Bedrock-backed [`ModelBackend`] using the non-streaming Converse API.
+/// Bedrock-backed [`ModelBackend`] using Converse and `ConverseStream`.
 ///
 /// Construct with [`Self::new`] (production — credentials/region load lazily
-/// via the AWS default chain on first `turn()`), or chain
+/// via the AWS default chain on first draw), or chain
 /// [`Self::with_test_endpoint`] (tests — a synchronously-built SDK `Config`
 /// pointed at a `wiremock` server with dummy static credentials + explicit
 /// region).
@@ -185,16 +188,17 @@ pub struct BedrockBackend {
     /// The canonical model name (`claude-haiku-5-5`, …) — kept for labels.
     canonical: String,
     /// Lazily-initialized SDK client. Empty after [`Self::new`] (production
-    /// loads it via `aws-config` on the first `turn()`); pre-filled by
+    /// loads it via `aws-config` on the first draw); pre-filled by
     /// [`Self::with_test_endpoint`] (synchronous test override).
     client: OnceCell<Client>,
+    effort: Option<Effort>,
 }
 
 impl BedrockBackend {
     /// Construct a backend for `canonical` (e.g. `claude-haiku-5-5`), mapped
     /// to its Bedrock inference-profile id. Returns `Err` — never panics —
     /// for an unmapped model. No AWS I/O happens here: the SDK client is
-    /// loaded lazily on the first `turn()` via the standard AWS credential
+    /// loaded lazily on the first draw via the standard AWS credential
     /// chain, so this stays synchronous (see the module pins).
     pub fn new(canonical: &str) -> Result<Self, String> {
         let model_id = map_model_id(canonical)
@@ -203,7 +207,42 @@ impl BedrockBackend {
             model_id: model_id.to_string(),
             canonical: canonical.to_string(),
             client: OnceCell::new(),
+            effort: None,
         })
+    }
+
+    /// Set the default Claude effort. A request's effort takes precedence.
+    #[must_use]
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.effort = Some(effort);
+        self
+    }
+
+    fn effort_fields(&self, req: &TurnRequest<'_>) -> Option<Document> {
+        if !self.canonical.starts_with("claude-") {
+            return None;
+        }
+        let effort = req.params.effort.or(self.effort)?;
+        Some(value_to_document(&serde_json::json!({
+            "output_config": { "effort": effort.as_str() }
+        })))
+    }
+
+    async fn client(&self) -> &Client {
+        self.client
+            .get_or_init(|| async {
+                let sdk = aws_config::defaults(BehaviorVersion::latest())
+                    .http_client(ring_http_client())
+                    .timeout_config(production_timeout_config())
+                    .load()
+                    .await;
+                Client::from_conf(
+                    aws_sdk_bedrockruntime::config::Builder::from(&sdk)
+                        .interceptor(CanonicalJsonInterceptor)
+                        .build(),
+                )
+            })
+            .await
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -252,6 +291,7 @@ impl BedrockBackend {
             model_id: self.model_id,
             canonical: self.canonical,
             client: cell,
+            effort: self.effort,
         }
     }
 
@@ -297,6 +337,7 @@ impl BedrockBackend {
             model_id: self.model_id,
             canonical: self.canonical,
             client: cell,
+            effort: self.effort,
         }
     }
 }
@@ -351,46 +392,76 @@ impl ModelBackend for BedrockBackend {
     }
 
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
-        // Production path: the AWS default credential/region chain (SSO/IMDS
-        // do async I/O) loads on first use. The test override pre-seeds the
-        // cell, so `get_or_try_init` returns immediately there.
-        let client = self
-            .client
-            .get_or_try_init(|| async {
-                let sdk = aws_config::defaults(BehaviorVersion::latest())
-                    .http_client(ring_http_client())
-                    .timeout_config(production_timeout_config())
-                    .load()
-                    .await;
-                Ok::<_, BackendError>(Client::from_conf(
-                    aws_sdk_bedrockruntime::config::Builder::from(&sdk)
-                        .interceptor(CanonicalJsonInterceptor)
-                        .build(),
-                ))
-            })
-            .await?;
-
+        let client = self.client().await;
         let output = client
             .converse()
             .model_id(self.model_id.clone())
             .set_messages(Some(build_messages(req, self.capabilities())))
-            .set_system(
-                req.system
-                    .map(|s| vec![SystemContentBlock::Text(s.to_string())]),
-            )
+            .set_system(build_system(req))
             .set_inference_config(Some(build_inference_config(req)))
             .set_tool_config(build_tool_config(req))
+            .set_additional_model_request_fields(self.effort_fields(req))
             .send()
             .await
             .map_err(map_converse_error)?;
 
         parse_converse_output(&output)
     }
+    async fn turn_stream(
+        &self,
+        req: &TurnRequest<'_>,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AssistantTurn, BackendError> {
+        let mut assembly = StreamAssembly::default();
+        let receive = async {
+            let mut stream = self
+                .client()
+                .await
+                .converse_stream()
+                .model_id(self.model_id.clone())
+                .set_messages(Some(build_messages(req, self.capabilities())))
+                .set_system(build_system(req))
+                .set_inference_config(Some(build_inference_config(req)))
+                .set_tool_config(build_tool_config(req))
+                .set_additional_model_request_fields(self.effort_fields(req))
+                .send()
+                .await
+                .map_err(map_stream_request_error)?
+                .stream;
+            while let Some(event) = stream.recv().await.map_err(map_stream_receive_error)? {
+                assembly.push(event, on_delta)?;
+                // The SDK can have more frames buffered when a callback cancels.
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    break;
+                }
+            }
+            Ok::<_, BackendError>(())
+        };
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(assembly.cancelled()),
+                result = receive => result?,
+            }
+        } else {
+            receive.await?;
+        }
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(assembly.cancelled());
+        }
+        assembly.finish()
+    }
 }
 
 // ============================================================================
 // Pure helpers — model-id map, request build, response parse, error classify
 // ============================================================================
+
+fn build_system(req: &TurnRequest<'_>) -> Option<Vec<SystemContentBlock>> {
+    req.system
+        .map(|s| vec![SystemContentBlock::Text(s.to_string())])
+}
 
 /// Map a canonical model name to its Bedrock inference-profile id for EXACTLY
 /// the four supported models. `None` for anything else (construction
@@ -691,15 +762,26 @@ fn parse_converse_output(
         .filter_map(map_response_block)
         .collect();
 
-    Ok(AssistantTurn {
+    Ok(assemble_turn(
         content,
-        stop_reason: map_stop_reason(out.stop_reason()),
-        usage: map_usage(out.usage(), Some(format!("{out:?}")))?,
-        // Bedrock has no diagnostics wire shape — locked: never parsed here.
+        map_stop_reason(out.stop_reason()),
+        map_usage(out.usage(), Some(format!("{out:?}")))?,
+    ))
+}
+
+fn assemble_turn(
+    content: Vec<ContentBlock>,
+    stop_reason: StopReason,
+    usage: Usage,
+) -> AssistantTurn {
+    AssistantTurn {
+        content,
+        stop_reason,
+        usage,
         cache_miss_reason: None,
         cache_diagnostics: None,
         cost_usd: None,
-    })
+    }
 }
 
 /// Map a Bedrock response `ContentBlock` to a normalized [`ContentBlock`].
@@ -740,6 +822,215 @@ fn map_response_block(block: &BedrockContentBlock) -> Option<ContentBlock> {
             input: document_to_value(tu.input()),
         })),
         _ => None,
+    }
+}
+
+#[derive(Default)]
+struct StreamAssembly {
+    // Index order is the order of blocks in the buffered response.
+    blocks: BTreeMap<i32, StreamBlock>,
+    stop_reason: Option<StopReason>,
+    usage: Option<Usage>,
+}
+
+enum StreamBlock {
+    Text(String),
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
+    Redacted(Vec<u8>),
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+    },
+    Complete(ContentBlock),
+}
+
+impl StreamAssembly {
+    fn push(
+        &mut self,
+        event: ConverseStreamOutput,
+        on_delta: &dyn Fn(StreamDelta),
+    ) -> Result<(), BackendError> {
+        match event {
+            ConverseStreamOutput::ContentBlockStart(event) => {
+                if let Some(ContentBlockStart::ToolUse(tool)) = event.start {
+                    let slot = self.blocks.entry(event.content_block_index);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = slot {
+                        slot.insert(StreamBlock::Tool {
+                            id: tool.tool_use_id,
+                            name: tool.name,
+                            input: String::new(),
+                        });
+                    } else {
+                        return Err(stream_protocol("duplicate content block start"));
+                    }
+                }
+            }
+            ConverseStreamOutput::ContentBlockDelta(event) => {
+                let index = event.content_block_index;
+                let delta = match event.delta {
+                    Some(ContentBlockDelta::Text(fragment)) => {
+                        let block = self
+                            .blocks
+                            .entry(index)
+                            .or_insert_with(|| StreamBlock::Text(String::new()));
+                        let StreamBlock::Text(text) = block else {
+                            return Err(stream_protocol("unexpected text delta"));
+                        };
+                        text.push_str(&fragment);
+                        Some(StreamDelta::Text(fragment))
+                    }
+                    Some(ContentBlockDelta::ReasoningContent(
+                        ReasoningContentBlockDelta::RedactedContent(blob),
+                    )) => {
+                        let block = self
+                            .blocks
+                            .entry(index)
+                            .or_insert_with(|| StreamBlock::Redacted(Vec::new()));
+                        let StreamBlock::Redacted(bytes) = block else {
+                            return Err(stream_protocol("unexpected redacted reasoning delta"));
+                        };
+                        bytes.extend_from_slice(blob.as_ref());
+                        None
+                    }
+                    Some(ContentBlockDelta::ReasoningContent(
+                        delta @ (ReasoningContentBlockDelta::Text(_)
+                        | ReasoningContentBlockDelta::Signature(_)),
+                    )) => {
+                        let block =
+                            self.blocks
+                                .entry(index)
+                                .or_insert_with(|| StreamBlock::Reasoning {
+                                    text: String::new(),
+                                    signature: None,
+                                });
+                        let StreamBlock::Reasoning { text, signature } = block else {
+                            return Err(stream_protocol("unexpected reasoning delta"));
+                        };
+                        if let ReasoningContentBlockDelta::Text(fragment) = delta {
+                            text.push_str(&fragment);
+                            Some(StreamDelta::Reasoning(fragment))
+                        } else {
+                            signature
+                                .get_or_insert_with(String::new)
+                                .push_str(delta.as_signature().expect("matched signature"));
+                            None
+                        }
+                    }
+                    Some(ContentBlockDelta::ToolUse(fragment)) => {
+                        let Some(StreamBlock::Tool { input, .. }) = self.blocks.get_mut(&index)
+                        else {
+                            return Err(stream_protocol("tool delta without an open tool block"));
+                        };
+                        input.push_str(fragment.input());
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    on_delta(delta);
+                }
+            }
+            ConverseStreamOutput::ContentBlockStop(event) => {
+                let index = event.content_block_index;
+                if let Some(block) = self.blocks.remove(&index) {
+                    self.blocks
+                        .insert(index, StreamBlock::Complete(block.finish()?));
+                }
+            }
+            ConverseStreamOutput::MessageStop(event) => {
+                self.stop_reason = Some(map_stop_reason(event.stop_reason()));
+            }
+            ConverseStreamOutput::Metadata(event) => {
+                self.usage = Some(map_usage(event.usage(), None)?);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<AssistantTurn, BackendError> {
+        let stop_reason = self
+            .stop_reason
+            .ok_or_else(|| stream_protocol("missing stop reason"))?;
+        let usage = self.usage.ok_or_else(|| stream_protocol("missing usage"))?;
+        let content = self
+            .blocks
+            .into_values()
+            .map(|block| match block {
+                StreamBlock::Complete(block) => Ok(block),
+                _ => Err(stream_protocol("unfinished content block")),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(assemble_turn(content, stop_reason, usage))
+    }
+
+    fn cancelled(self) -> BackendError {
+        let content: Vec<_> = self
+            .blocks
+            .into_values()
+            .filter_map(StreamBlock::partial)
+            .collect();
+        BackendError::Cancelled {
+            partial: (!content.is_empty()).then(|| {
+                Box::new(assemble_turn(
+                    content,
+                    self.stop_reason
+                        .unwrap_or_else(|| StopReason::Other("cancelled".to_string())),
+                    self.usage.unwrap_or(Usage {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        reasoning_tokens: None,
+                    }),
+                ))
+            }),
+        }
+    }
+}
+
+impl StreamBlock {
+    fn finish(self) -> Result<ContentBlock, BackendError> {
+        match self {
+            Self::Tool { id, name, input } => Ok(ContentBlock::ToolCall(ToolCallRequest {
+                id,
+                name,
+                input: serde_json::from_str(&input)
+                    .map_err(|err| stream_protocol(&format!("invalid tool JSON: {err}")))?,
+            })),
+            Self::Complete(_) => Err(stream_protocol("duplicate content block stop")),
+            block => Ok(block.partial().expect("text or reasoning")),
+        }
+    }
+
+    fn partial(self) -> Option<ContentBlock> {
+        match self {
+            Self::Text(text) => Some(ContentBlock::Text(text)),
+            Self::Reasoning { text, signature } => Some(ContentBlock::Reasoning {
+                text,
+                opaque: signature,
+            }),
+            Self::Redacted(bytes) => Some(ContentBlock::Reasoning {
+                text: String::new(),
+                opaque: Some(format!(
+                    "{REDACTED_OPAQUE_PREFIX}{}",
+                    base64::encode(&bytes)
+                )),
+            }),
+            Self::Tool { .. } | Self::Complete(ContentBlock::ToolCall(_)) => None,
+            Self::Complete(block) => Some(block),
+        }
+    }
+}
+
+fn stream_protocol(message: &str) -> BackendError {
+    BackendError::Protocol {
+        message: format!("converse-stream: {message}"),
+        raw: None,
     }
 }
 
@@ -785,32 +1076,95 @@ fn map_usage(
 // Error mapping
 // ============================================================================
 
+fn map_stream_request_error(err: SdkError<ConverseStreamError>) -> BackendError {
+    match &err {
+        SdkError::ServiceError(service) => {
+            let error = service.err();
+            let status = service.raw().status().as_u16();
+            classify_stream_service(error, status)
+                .unwrap_or_else(|| classify_by_status(status, error))
+        }
+        _ => map_transport_error("converse-stream", err),
+    }
+}
+
+// The receiver's raw response is an EventStream message, not an HTTP response.
+fn map_stream_receive_error<R: std::fmt::Debug>(
+    err: SdkError<ConverseStreamOutputError, R>,
+) -> BackendError {
+    if let SdkError::ServiceError(service) = &err {
+        return match service.err() {
+            ConverseStreamOutputError::ThrottlingException(_) => {
+                transient_error(TransientKind::RateLimit)
+            }
+            ConverseStreamOutputError::InternalServerException(_)
+            | ConverseStreamOutputError::ServiceUnavailableException(_)
+            | ConverseStreamOutputError::ModelStreamErrorException(_) => {
+                transient_error(TransientKind::ServerError)
+            }
+            ConverseStreamOutputError::ValidationException(error) => {
+                classify_validation(error.message().unwrap_or_default(), 400)
+            }
+            _ => map_transport_error("converse-stream", err),
+        };
+    }
+    map_transport_error("converse-stream", err)
+}
+
+fn map_transport_error<E: std::fmt::Debug, R: std::fmt::Debug>(
+    operation: &str,
+    err: SdkError<E, R>,
+) -> BackendError {
+    match err {
+        SdkError::TimeoutError(_) => transient_error(TransientKind::Timeout),
+        SdkError::DispatchFailure(err) if err.is_timeout() => {
+            transient_error(TransientKind::Timeout)
+        }
+        SdkError::DispatchFailure(_) => transient_error(TransientKind::Network),
+        other => BackendError::Protocol {
+            message: format!("{operation} transport/parse failure: {other}"),
+            raw: Some(format!("{other:?}")),
+        },
+    }
+}
+
+fn classify_stream_service(error: &impl ProvideErrorMetadata, status: u16) -> Option<BackendError> {
+    let message = error.message().unwrap_or_default();
+    Some(match error.code()? {
+        "ThrottlingException" => transient_error(TransientKind::RateLimit),
+        "ModelNotReadyException" => transient_error(TransientKind::Overloaded),
+        "ServiceUnavailableException" | "InternalServerException" | "ModelStreamErrorException" => {
+            transient_error(TransientKind::ServerError)
+        }
+        "ModelTimeoutException" => transient_error(TransientKind::Timeout),
+        "ValidationException" => classify_validation(message, status),
+        "AccessDeniedException" => BackendError::Terminal {
+            kind: TerminalKind::Auth,
+            message: message.to_string(),
+        },
+        "ResourceNotFoundException" | "ModelErrorException" => BackendError::Terminal {
+            kind: TerminalKind::UnknownModel,
+            message: message.to_string(),
+        },
+        _ => return None,
+    })
+}
+
+fn transient_error(kind: TransientKind) -> BackendError {
+    BackendError::Transient {
+        kind,
+        retry_after: None,
+    }
+}
+
 /// Classify a `SdkError<ConverseError>` into the [`BackendError`] taxonomy.
 /// `retry_after` is `None` on every Bedrock transient in v1 (the SDK's
 /// throttling/retry metadata is not plumbed through; the loop falls back to
 /// its own backoff).
 fn map_converse_error(err: SdkError<ConverseError>) -> BackendError {
     match err {
-        SdkError::TimeoutError(_) => BackendError::Transient {
-            kind: TransientKind::Timeout,
-            retry_after: None,
-        },
-        SdkError::DispatchFailure(df) => BackendError::Transient {
-            kind: if df.is_timeout() {
-                TransientKind::Timeout
-            } else {
-                TransientKind::Network
-            },
-            retry_after: None,
-        },
         SdkError::ServiceError(se) => classify_service_error(se.err(), se.raw().status().as_u16()),
-        // ResponseError (unparsable 200) and ConstructionFailure (request
-        // build) neither carry a usable provider error response — surface as
-        // Protocol with the debug form for triage.
-        other => BackendError::Protocol {
-            message: format!("converse transport/parse failure: {other}"),
-            raw: Some(format!("{other:?}")),
-        },
+        other => map_transport_error("converse", other),
     }
 }
 
@@ -851,7 +1205,10 @@ fn classify_service_error(err: &ConverseError, status: u16) -> BackendError {
 }
 
 /// Status-based fallback for `Unhandled` / unrecognized error codes.
-fn classify_by_status(status: u16, err: &ConverseError) -> BackendError {
+fn classify_by_status(
+    status: u16,
+    err: &(impl std::fmt::Display + std::fmt::Debug),
+) -> BackendError {
     match status {
         429 => BackendError::Transient {
             kind: TransientKind::RateLimit,
@@ -965,9 +1322,9 @@ mod tests {
         production_timeout_config, value_to_document,
     };
     use crate::model::{
-        BackendError, ContentBlock, DEFAULT_MAX_TOKENS, MaxTokensSource, Message, ModelBackend,
-        OutputCapResolution, SamplingParams, StopReason, TerminalKind, ToolCallRequest,
-        TransientKind, TurnRequest, UserBlock,
+        BackendError, CancelSignal, ContentBlock, DEFAULT_MAX_TOKENS, Effort, MaxTokensSource,
+        Message, ModelBackend, OutputCapResolution, SamplingParams, StopReason, StreamDelta,
+        TerminalKind, ToolCallRequest, TransientKind, TurnRequest, UserBlock,
     };
     use aws_sdk_bedrockruntime::error::SdkError;
     use aws_sdk_bedrockruntime::operation::converse::ConverseError;
@@ -1134,6 +1491,567 @@ mod tests {
             let raw = std::str::from_utf8(&wire.body).unwrap();
             assert_eq!(raw.matches(r#"{"additionalProperties":false,"properties":{},"required":[],"type":"object"}"#).count(), 2);
             assert!(raw.contains(r#""input":{"a":3,"b":2,"m":4,"z":1}"#));
+        }
+    }
+
+    const EVENT_STREAM: &str = "application/vnd.amazon.eventstream";
+
+    // AWS EventStream frames carry string headers and CRC-32 checksums for
+    // the prelude and the entire message. Exercise the SDK's real decoder.
+    fn frame(kind: &str, name: &str, payload: &Value) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut crc = !0_u32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & 0_u32.wrapping_sub(crc & 1));
+                }
+            }
+            !crc
+        }
+
+        let type_header = if kind == "event" {
+            ":event-type"
+        } else {
+            ":exception-type"
+        };
+        let mut headers = Vec::new();
+        for (key, value) in [
+            (":message-type", kind),
+            (type_header, name),
+            (":content-type", "application/json"),
+        ] {
+            headers.push(u8::try_from(key.len()).unwrap());
+            headers.extend(key.bytes());
+            headers.push(7); // String header type
+            headers.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+            headers.extend(value.bytes());
+        }
+        let payload = payload.to_string();
+        let mut bytes = Vec::new();
+        bytes.extend(
+            u32::try_from(16 + headers.len() + payload.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        bytes.extend(u32::try_from(headers.len()).unwrap().to_be_bytes());
+        bytes.extend(crc(&bytes).to_be_bytes());
+        bytes.extend(headers);
+        bytes.extend(payload.bytes());
+        bytes.extend(crc(&bytes).to_be_bytes());
+        bytes
+    }
+
+    fn event(name: &str, payload: &Value) -> Vec<u8> {
+        frame("event", name, payload)
+    }
+
+    fn delta(index: i32, payload: &Value) -> Vec<u8> {
+        event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":index,"delta":payload}),
+        )
+    }
+
+    fn block_stop(index: i32) -> Vec<u8> {
+        event("contentBlockStop", &json!({"contentBlockIndex":index}))
+    }
+
+    fn tool_start(index: i32, id: &str, name: &str) -> Vec<u8> {
+        event(
+            "contentBlockStart",
+            &json!({
+                "contentBlockIndex":index, "start":{"toolUse":{"toolUseId":id,"name":name}}
+            }),
+        )
+    }
+
+    fn stream_usage() -> Value {
+        json!({"inputTokens":11,"outputTokens":8,"totalTokens":19,
+               "cacheReadInputTokens":30,"cacheWriteInputTokens":5})
+    }
+
+    fn message_stop(reason: &str) -> Vec<u8> {
+        event("messageStop", &json!({"stopReason":reason}))
+    }
+
+    fn metadata() -> Vec<u8> {
+        event(
+            "metadata",
+            &json!({"usage":stream_usage(),"metrics":{"latencyMs":5}}),
+        )
+    }
+
+    async fn mount_stream(server: &MockServer, body: Vec<u8>) {
+        Mock::given(method("POST"))
+            .and(path_regex("/converse-stream$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body)
+                    .insert_header("content-type", EVENT_STREAM),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stream_requests_match_buffered_requests_and_are_canonical() {
+        let tools = vec![json!({
+            "name":"first","description":"first tool",
+            "input_schema":{"type":"object","properties":{"z":{"type":"object","properties":{"y":{"type":"number"},"x":{"type":"string"}}},"a":{"type":"boolean"}}}
+        })];
+        let mut messages = user_hi();
+        messages.extend([
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(ToolCallRequest {
+                    id: "id".into(),
+                    name: "first".into(),
+                    input: json!({"z":{"y":1,"x":"x"},"a":true}),
+                })],
+            },
+            Message::User {
+                content: vec![UserBlock::Text("continue".into())],
+            },
+        ]);
+        for (model, default, explicit, expected, repeats) in [
+            (
+                "claude-haiku-5-5",
+                Some(Effort::Low),
+                Some(Effort::High),
+                Some(Effort::High),
+                10,
+            ),
+            (
+                "claude-sonnet-5-5",
+                Some(Effort::Medium),
+                None,
+                Some(Effort::Medium),
+                1,
+            ),
+            (
+                "claude-opus-5-5",
+                None,
+                Some(Effort::Max),
+                Some(Effort::Max),
+                1,
+            ),
+            ("claude-haiku-5-5", None, None, None, 1),
+            (
+                "amazon.ergo-1.0",
+                Some(Effort::Low),
+                Some(Effort::Max),
+                None,
+                1,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_stream(&server, [message_stop("end_turn"), metadata()].concat()).await;
+            mount_ok(
+                &server,
+                &converse_body(&json!([{"text":"ok"}]), "end_turn", &stream_usage()),
+            )
+            .await;
+
+            let backend = BedrockBackend::new(model).unwrap();
+            let backend = if let Some(effort) = default {
+                backend.with_effort(effort)
+            } else {
+                backend
+            }
+            .with_test_endpoint(&server.uri(), "us-east-1");
+            let params = SamplingParams {
+                effort: explicit,
+                ..params()
+            };
+            let req = TurnRequest {
+                messages: &messages,
+                tools: &tools,
+                system: Some("system\ninstructions"),
+                params: &params,
+            };
+            backend.turn(&req).await.unwrap();
+            for _ in 0..repeats {
+                backend
+                    .turn_stream(&req, &|_| panic!("no content deltas"), None)
+                    .await
+                    .unwrap();
+            }
+            let captured = server.received_requests().await.unwrap();
+            assert_eq!(captured.len(), repeats + 1);
+            assert_stream_request_body(&captured[0].body, &tools[0]["input_schema"], expected);
+            for wire in &captured[1..] {
+                assert_eq!(
+                    wire.url.path(),
+                    format!("/model/{}/converse-stream", map_model_id(model).unwrap())
+                );
+                assert_eq!(wire.body, captured[0].body);
+                assert_eq!(wire.body, super::canonical_json_bytes(&wire.body).unwrap());
+                assert_eq!(wire.headers["content-length"], wire.body.len().to_string());
+            }
+        }
+    }
+
+    fn assert_stream_request_body(body: &[u8], schema: &Value, expected: Option<Effort>) {
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["system"][0]["text"], "system\ninstructions");
+        assert_eq!(body["inferenceConfig"]["maxTokens"], 1024);
+        assert_eq!(
+            body["messages"][1]["content"][0]["toolUse"]["input"]["z"]["y"],
+            1
+        );
+        assert_eq!(
+            body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"],
+            *schema
+        );
+        if let Some(effort) = expected {
+            assert_eq!(
+                body["additionalModelRequestFields"],
+                json!({"output_config":{"effort":effort.as_str()}})
+            );
+        } else {
+            assert!(body.get("additionalModelRequestFields").is_none());
+        }
+    }
+
+    // Hold the socket open while the test drives the request and decides
+    // when to release response headers or the remainder of the body.
+    async fn accept_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8(request).unwrap().starts_with(
+                "POST /model/us.anthropic.claude-haiku-5-5/converse-stream HTTP/1.1\r\n"
+            )
+        );
+        socket
+    }
+
+    async fn stream_headers(socket: &mut tokio::net::TcpStream, body_len: usize) {
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {EVENT_STREAM}\r\nContent-Length: {body_len}\r\n\r\n",
+        ).as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_delivers_ordered_deltas_before_completion_and_matches_buffered_turn() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = [
+            event("messageStart", &json!({"role":"assistant"})),
+            delta(0, &json!({"text":"he"})),
+            delta(0, &json!({"text":"llo"})),
+            block_stop(0),
+            delta(1, &json!({"reasoningContent":{"text":"rea"}})),
+            delta(1, &json!({"reasoningContent":{"text":"son"}})),
+            delta(1, &json!({"reasoningContent":{"signature":"sig-"}})),
+            delta(1, &json!({"reasoningContent":{"signature":"nature"}})),
+            block_stop(1),
+            delta(2, &json!({"reasoningContent":{"redactedContent":"AQ=="}})),
+            delta(2, &json!({"reasoningContent":{"redactedContent":"AgM="}})),
+            block_stop(2),
+            tool_start(3, "call-a", "first"),
+            delta(3, &json!({"toolUse":{"input":"{\"a\":"}})),
+            delta(3, &json!({"toolUse":{"input":"1}"}})),
+            block_stop(3),
+            tool_start(4, "call-b", "second"),
+            delta(4, &json!({"toolUse":{"input":"{\"b\":"}})),
+            delta(4, &json!({"toolUse":{"input":"[2]}"}})),
+            block_stop(4),
+        ]
+        .concat();
+        let stop = message_stop("tool_use");
+        let metadata = metadata();
+        let expected_content = json!([
+            {"text":"hello"},
+            {"reasoningContent":{"reasoningText":{"text":"reason","signature":"sig-nature"}}},
+            {"reasoningContent":{"redactedContent":"AQID"}},
+            {"toolUse":{"toolUseId":"call-a","name":"first","input":{"a":1}}},
+            {"toolUse":{"toolUseId":"call-b","name":"second","input":{"b":[2]}}},
+        ]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let streaming_backend = backend(&format!("http://{}", listener.local_addr().unwrap()));
+        let messages = user_hi();
+        let req = request(&messages, &[], None);
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let callback = |delta| send.send(delta).unwrap();
+        let mut turn = std::pin::pin!(streaming_backend.turn_stream(&req, &callback, None));
+        let drive_server = async {
+            let mut socket = accept_request(&listener).await;
+            stream_headers(&mut socket, first.len() + stop.len() + metadata.len()).await;
+            socket.write_all(&first).await.unwrap();
+            for expected in [
+                StreamDelta::Text("he".into()),
+                StreamDelta::Text("llo".into()),
+                StreamDelta::Reasoning("rea".into()),
+                StreamDelta::Reasoning("son".into()),
+            ] {
+                assert_eq!(received.recv().await, Some(expected));
+            }
+            assert!(received.try_recv().is_err());
+            socket.write_all(&stop).await.unwrap();
+            socket
+        };
+        let mut socket = tokio::select! {
+            result = &mut turn => panic!("completed before metadata: {result:?}"),
+            socket = tokio::time::timeout(Duration::from_secs(5), drive_server) => socket.unwrap(),
+        };
+        socket.write_all(&metadata).await.unwrap();
+        let streamed = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.try_recv().is_err());
+
+        let server = MockServer::start().await;
+        mount_ok(
+            &server,
+            &converse_body(&expected_content, "tool_use", &stream_usage()),
+        )
+        .await;
+        let buffered = backend(&server.uri()).turn(&req).await.unwrap();
+        assert_eq!(streamed, buffered);
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_invalid_stream_is_a_protocol_error() {
+        for (body, diagnostic) in [
+            (metadata(), "missing stop reason"),
+            (message_stop("end_turn"), "missing usage"),
+            (
+                [
+                    delta(0, &json!({"text":"unfinished"})),
+                    message_stop("end_turn"),
+                    metadata(),
+                ]
+                .concat(),
+                "unfinished content block",
+            ),
+            (
+                [
+                    tool_start(0, "call", "tool"),
+                    delta(0, &json!({"toolUse":{"input":"{"}})),
+                    block_stop(0),
+                ]
+                .concat(),
+                "invalid tool JSON",
+            ),
+            (
+                [delta(0, &json!({"toolUse":{"input":"{}"}}))].concat(),
+                "tool delta without",
+            ),
+            (
+                [
+                    delta(0, &json!({"text":"ok"})),
+                    block_stop(0),
+                    block_stop(0),
+                ]
+                .concat(),
+                "duplicate content block stop",
+            ),
+            (
+                [tool_start(0, "a", "tool"), tool_start(0, "b", "tool")].concat(),
+                "duplicate content block start",
+            ),
+            (
+                [tool_start(0, "a", "tool"), delta(0, &json!({"text":"bad"}))].concat(),
+                "unexpected text",
+            ),
+            (
+                [
+                    tool_start(0, "a", "tool"),
+                    delta(0, &json!({"reasoningContent":{"text":"bad"}})),
+                ]
+                .concat(),
+                "unexpected reasoning",
+            ),
+            (
+                [
+                    tool_start(0, "a", "tool"),
+                    delta(0, &json!({"reasoningContent":{"redactedContent":"AQ=="}})),
+                ]
+                .concat(),
+                "unexpected redacted reasoning",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_stream(&server, body).await;
+            let messages = user_hi();
+            let error = backend(&server.uri())
+                .turn_stream(&request(&messages, &[], None), &|_| {}, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Protocol { message, .. } if message.contains(diagnostic))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_classifies_request_and_receive_errors() {
+        let messages = user_hi();
+        let req = request(&messages, &[], None);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-amzn-errortype", "AccessDeniedException")
+                    .set_body_json(json!({"message":"denied"})),
+            )
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            backend(&server.uri())
+                .turn_stream(&req, &|_| {}, None)
+                .await
+                .unwrap_err(),
+            BackendError::Terminal {
+                kind: TerminalKind::Auth,
+                ..
+            }
+        ));
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            backend(&server.uri())
+                .turn_stream(&req, &|_| {}, None)
+                .await
+                .unwrap_err(),
+            BackendError::Transient {
+                kind: TransientKind::Timeout,
+                ..
+            }
+        ));
+
+        for (name, kind) in [
+            ("throttlingException", Some(TransientKind::RateLimit)),
+            ("internalServerException", Some(TransientKind::ServerError)),
+            (
+                "serviceUnavailableException",
+                Some(TransientKind::ServerError),
+            ),
+            (
+                "modelStreamErrorException",
+                Some(TransientKind::ServerError),
+            ),
+            ("validationException", None),
+        ] {
+            server.reset().await;
+            mount_stream(
+                &server,
+                frame("exception", name, &json!({"message":"test error"})),
+            )
+            .await;
+            let error = backend(&server.uri())
+                .turn_stream(&req, &|_| {}, None)
+                .await
+                .unwrap_err();
+            if let Some(expected) = kind {
+                assert!(
+                    matches!(error, BackendError::Transient { kind, retry_after: None } if kind == expected),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, BackendError::Terminal { kind: TerminalKind::BadRequest, message } if message == "test error")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_pre_cancel_skips_client_initialization() {
+        let backend = BedrockBackend::new("claude-haiku-5-5").unwrap();
+        let cancel = CancelSignal::new();
+        cancel.cancel();
+        let messages = user_hi();
+        let req = request(&messages, &[], None);
+        assert!(matches!(
+            backend
+                .turn_stream(&req, &|_| panic!("unexpected delta"), Some(&cancel))
+                .await,
+            Err(BackendError::Cancelled { partial: None })
+        ));
+        assert!(backend.client.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_cancels_with_headers_or_next_frame_pending() {
+        use tokio::io::AsyncWriteExt;
+
+        for send_frames in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = backend(&format!("http://{}", listener.local_addr().unwrap()));
+            let cancel = CancelSignal::new();
+            let messages = user_hi();
+            let req = request(&messages, &[], None);
+            let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let callback = |delta| send.send(delta).unwrap();
+            let mut turn = std::pin::pin!(backend.turn_stream(&req, &callback, Some(&cancel)));
+            let drive_server = async {
+                let mut socket = accept_request(&listener).await;
+                if send_frames {
+                    let frames = [
+                        delta(0, &json!({"text":"heard"})),
+                        block_stop(0),
+                        tool_start(1, "call", "tool"),
+                        delta(1, &json!({"toolUse":{"input":"{"}})),
+                        delta(2, &json!({"reasoningContent":{"text":"thinking"}})),
+                    ]
+                    .concat();
+                    stream_headers(&mut socket, frames.len() + 100).await;
+                    socket.write_all(&frames).await.unwrap();
+                    assert_eq!(
+                        received.recv().await,
+                        Some(StreamDelta::Text("heard".into()))
+                    );
+                    assert_eq!(
+                        received.recv().await,
+                        Some(StreamDelta::Reasoning("thinking".into()))
+                    );
+                }
+                socket
+            };
+            let _held_socket = tokio::select! {
+                result = &mut turn => panic!("completed before cancellation: {result:?}"),
+                socket = tokio::time::timeout(Duration::from_secs(5), drive_server) => socket.unwrap(),
+            };
+            cancel.cancel();
+            let error = tokio::time::timeout(Duration::from_secs(2), turn)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(!error.is_retryable());
+            let BackendError::Cancelled { partial } = error else {
+                panic!("{error:?}")
+            };
+            if send_frames {
+                assert_eq!(
+                    partial.unwrap().content,
+                    [
+                        ContentBlock::Text("heard".into()),
+                        ContentBlock::Reasoning {
+                            text: "thinking".into(),
+                            opaque: None
+                        },
+                    ]
+                );
+            } else {
+                assert!(partial.is_none());
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
         }
     }
 
