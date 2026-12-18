@@ -432,6 +432,78 @@ impl From<AssistantTurn> for Message {
 
 // ===== Request side ===================================================
 
+/// Provider-independent reasoning effort requested for a model draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl Effort {
+    /// The canonical lowercase spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "max" => Ok(Self::Max),
+            _ => Err(format!("unknown effort: {value}")),
+        }
+    }
+}
+
+/// A provisional fragment of a single model draw, delivered in draw order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Text(String),
+    Reasoning(String),
+}
+
+/// One-way cancellation shared by a caller and all clones and waiters.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal {
+    state: tokio::sync::watch::Sender<bool>,
+}
+
+impl CancelSignal {
+    /// Create an uncancelled signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancel this signal and wake all current waiters.
+    pub fn cancel(&self) {
+        self.state.send_replace(true);
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        *self.state.borrow()
+    }
+
+    /// Wait until cancelled, including when cancellation already happened.
+    pub async fn cancelled(&self) {
+        let mut state = self.state.subscribe();
+        let _ = state.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 /// Per-call sampling knobs. Provider-agnostic; each backend translates these
 /// into its wire format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,6 +511,8 @@ pub struct SamplingParams {
     pub max_tokens: u32,
     pub temperature: Option<f32>,
     pub stop_sequences: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 /// One full request to the backend — what [`ModelBackend::turn`] takes.
@@ -493,7 +567,7 @@ pub enum TerminalKind {
 /// The classified failure surface of a [`ModelBackend::turn`] call.
 ///
 /// **The loop never sees provider-native errors** — each backend translates
-/// its wire failures into one of these four variants:
+/// its wire failures into one of these variants:
 ///
 /// - [`Self::Transient`] — retrying the same request might work.
 ///   [`Self::is_retryable`] returns `true` for exactly this variant.
@@ -506,6 +580,7 @@ pub enum TerminalKind {
 /// - [`Self::Protocol`] — the provider returned a shape we can't parse. The
 ///   raw payload (if we have it) is attached for triage; this is a bug in
 ///   the adapter, not a retryable failure.
+/// - [`Self::Cancelled`] — the caller stopped the draw.
 ///
 /// Not `Serialize`/`Deserialize` on purpose: this is a runtime error, not
 /// something the run record persists.
@@ -526,6 +601,9 @@ pub enum BackendError {
     /// A non-retryable failure: the request will never succeed as-is.
     #[error("terminal backend failure ({kind:?}): {message}")]
     Terminal { kind: TerminalKind, message: String },
+    /// A stopped draw may carry the content assembled before cancellation.
+    #[error("backend call cancelled")]
+    Cancelled { partial: Option<Box<AssistantTurn>> },
     /// The provider returned a shape the adapter couldn't parse. This is an
     /// adapter bug; `raw` is the unparsed payload (when available) for
     /// triage.
@@ -698,6 +776,37 @@ pub trait ModelBackend: Send + Sync {
     /// types defined in this module.
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError>;
 
+    /// Execute one draw, delivering provisional text and reasoning in order.
+    /// Native streaming backends should observe cancellation while gathering
+    /// fragments. The default races cancellation against a single buffered
+    /// draw and projects its blocks after the draw completes.
+    async fn turn_stream(
+        &self,
+        req: &TurnRequest<'_>,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AssistantTurn, BackendError> {
+        let turn = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(BackendError::Cancelled { partial: None }),
+                result = self.turn(req) => result?,
+            }
+        } else {
+            self.turn(req).await?
+        };
+        for block in &turn.content {
+            match block {
+                ContentBlock::Text(text) => on_delta(StreamDelta::Text(text.clone())),
+                ContentBlock::Reasoning { text, .. } => {
+                    on_delta(StreamDelta::Reasoning(text.clone()));
+                }
+                ContentBlock::ToolCall(_) => {}
+            }
+        }
+        Ok(turn)
+    }
+
     /// Resolve this backend/model pair's per-turn output cap — the value the
     /// loop threads into [`SamplingParams::max_tokens`] each iteration
     /// unless the operator overrode it.
@@ -754,9 +863,9 @@ pub trait ModelBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssistantTurn, BackendError, ContentBlock, DEFAULT_MAX_TOKENS, MaxTokensSource, Message,
-        ModelBackend, OutputCapResolution, SamplingParams, StopReason, TerminalKind,
-        ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
+        AssistantTurn, BackendError, CancelSignal, ContentBlock, DEFAULT_MAX_TOKENS, Effort,
+        MaxTokensSource, Message, ModelBackend, OutputCapResolution, SamplingParams, StopReason,
+        StreamDelta, TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
     };
     use async_trait::async_trait;
     use serde::{Serialize, de::DeserializeOwned};
@@ -961,16 +1070,16 @@ mod tests {
 
     #[test]
     fn round_trip_sampling_params() {
-        round_trip(&SamplingParams {
-            max_tokens: 1024,
-            temperature: Some(0.7),
-            stop_sequences: vec!["END".to_string(), "STOP".to_string()],
-        });
-        round_trip(&SamplingParams {
-            max_tokens: 256,
-            temperature: None,
-            stop_sequences: vec![],
-        });
+        let legacy = json!({"max_tokens": 256, "temperature": null, "stop_sequences": []});
+        let params: SamplingParams = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(params.effort, None);
+        assert_eq!(serde_json::to_value(&params).unwrap(), legacy);
+        for effort in [Effort::Low, Effort::Medium, Effort::High, Effort::Max] {
+            round_trip(&SamplingParams {
+                effort: Some(effort),
+                ..params.clone()
+            });
+        }
     }
 
     // ---- absent != zero for Option<u32> in Usage ----
@@ -1147,6 +1256,7 @@ mod tests {
             raw: Some("{not json".to_string()),
         };
         assert!(!proto.is_retryable());
+        assert!(!BackendError::Cancelled { partial: None }.is_retryable());
         let proto_no_raw = BackendError::Protocol {
             message: "schema drift".to_string(),
             raw: None,
@@ -1182,6 +1292,7 @@ mod tests {
             max_tokens: 256,
             temperature: Some(0.0),
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: Some("you are a harness"),
@@ -1249,6 +1360,7 @@ mod tests {
             max_tokens: 16,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: None,
@@ -1277,6 +1389,143 @@ mod tests {
         let mock = crate::test_support::MockBackend::new(vec![]);
         assert!(!mock.accepts_documents());
         assert!(mock.with_accepts_documents(true).accepts_documents());
+    }
+
+    #[test]
+    fn effort_uses_canonical_lowercase_spellings() {
+        for (effort, spelling) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::Max, "max"),
+        ] {
+            assert_eq!(effort.as_str(), spelling);
+            assert_eq!(spelling.parse::<Effort>().unwrap(), effort);
+            assert_eq!(serde_json::to_value(effort).unwrap(), spelling);
+            round_trip(&effort);
+        }
+        for unknown in ["Low", "", "extra_high"] {
+            assert!(unknown.parse::<Effort>().is_err());
+            assert!(serde_json::from_value::<Effort>(json!(unknown)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_sticky_for_pending_and_late_waiters() {
+        let signal = CancelSignal::new();
+        let clone = signal.clone();
+        let mut first = std::pin::pin!(signal.cancelled());
+        let mut second = std::pin::pin!(clone.cancelled());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(!signal.is_cancelled());
+        clone.cancel();
+        signal.cancel();
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(clone.is_cancelled());
+
+        let signal = CancelSignal::new();
+        signal.clone().cancel();
+        assert!(std::pin::pin!(signal.cancelled()).poll(&mut cx).is_ready());
+    }
+
+    struct StreamingFallbackBackend {
+        draws: std::sync::atomic::AtomicUsize,
+        pending: bool,
+    }
+
+    #[async_trait]
+    impl ModelBackend for StreamingFallbackBackend {
+        async fn turn(&self, _req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+            self.draws
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.pending {
+                std::future::pending().await
+            } else {
+                Ok(sample_assistant_turn())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dyn_default_stream_projects_ordered_text_and_reasoning() {
+        let backend = StreamingFallbackBackend {
+            draws: 0.into(),
+            pending: false,
+        };
+        let erased: &dyn ModelBackend = &backend;
+        let params = stream_test_params();
+        let req = stream_test_request(&params);
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let result = erased
+            .turn_stream(&req, &|delta| deltas.lock().unwrap().push(delta), None)
+            .await
+            .unwrap();
+        let expected = sample_assistant_turn();
+        assert_eq!(result, expected);
+        let expected_deltas: Vec<_> = expected
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(StreamDelta::Text(text)),
+                ContentBlock::Reasoning { text, .. } => Some(StreamDelta::Reasoning(text)),
+                ContentBlock::ToolCall(_) => None,
+            })
+            .collect();
+        assert_eq!(deltas.into_inner().unwrap(), expected_deltas);
+        assert_eq!(backend.draws.into_inner(), 1);
+    }
+
+    #[tokio::test]
+    async fn dyn_default_stream_cancels_before_poll_and_during_a_pending_draw() {
+        let backend = StreamingFallbackBackend {
+            draws: 0.into(),
+            pending: true,
+        };
+        let erased: &dyn ModelBackend = &backend;
+        let params = stream_test_params();
+        let req = stream_test_request(&params);
+        let on_delta = |_| panic!("cancelled draw produced a delta");
+        let pending_cancel = CancelSignal::new();
+        let pre_cancel = CancelSignal::new();
+        pre_cancel.cancel();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut pre = std::pin::pin!(erased.turn_stream(&req, &on_delta, Some(&pre_cancel)));
+        assert!(matches!(
+            pre.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(BackendError::Cancelled { partial: None }))
+        ));
+        assert_eq!(backend.draws.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let mut pending =
+            std::pin::pin!(erased.turn_stream(&req, &on_delta, Some(&pending_cancel)));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(backend.draws.load(std::sync::atomic::Ordering::Relaxed), 1);
+        pending_cancel.cancel();
+        assert!(matches!(
+            pending.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(BackendError::Cancelled { partial: None }))
+        ));
+    }
+
+    fn stream_test_params() -> SamplingParams {
+        SamplingParams {
+            max_tokens: 16,
+            temperature: None,
+            stop_sequences: vec![],
+            effort: None,
+        }
+    }
+
+    fn stream_test_request(params: &SamplingParams) -> TurnRequest<'_> {
+        TurnRequest {
+            system: None,
+            messages: &[],
+            tools: &[],
+            params,
+        }
     }
 
     struct TurnOnlyBackend;
@@ -1326,6 +1575,7 @@ mod tests {
             max_tokens: 16,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: None,

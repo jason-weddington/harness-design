@@ -470,6 +470,7 @@ mod tests {
             max_tokens: 8,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let request = TurnRequest {
             system: None,

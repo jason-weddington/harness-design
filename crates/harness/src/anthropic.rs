@@ -934,6 +934,7 @@ mod tests {
             max_tokens: 1024,
             temperature: Some(0.0),
             stop_sequences: vec!["STOP".to_string()],
+            effort: None,
         }
     }
 
@@ -1283,6 +1284,7 @@ mod tests {
             max_tokens: 512,
             temperature: Some(0.3),
             stop_sequences: vec!["END".to_string()],
+            effort: None,
         };
         let req = TurnRequest {
             system: Some("you are a harness"),
@@ -1440,6 +1442,7 @@ mod tests {
             max_tokens: 16,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let tools: Vec<Value> = Vec::new();
         let request = TurnRequest {
@@ -1492,6 +1495,7 @@ mod tests {
             max_tokens: 16,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: None,
@@ -2466,6 +2470,7 @@ mod image_tests {
             max_tokens: 123,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = crate::model::TurnRequest {
             system: None,

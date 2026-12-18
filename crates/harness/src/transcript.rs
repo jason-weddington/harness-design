@@ -306,14 +306,16 @@
 //!    "compact_trigger":null}
 //!   ```
 //!
-//! - **`backend_error`** — emitted for EVERY failed `backend.turn` inside the
-//!   retry loop, transients that will be retried included. Fields: `iteration`,
+//! - **`backend_error`** — emitted for every failed draw in the retry loop.
+//!   Fields: `iteration`,
 //!   `attempt` (0-based index of this failed call within the iteration),
-//!   `retryable`, `will_retry` (`retryable && attempt < config.max_retries`),
+//!   `retryable`, `will_retry` (retryable with attempts available and no stop requested),
 //!   `error` (`Display`), `error_debug` (`Debug` — carries `Protocol`'s `raw`/
 //!   `kind`/`retry_after`), `latency_ms` (this failed call only),
 //!   `retry_delay_ms` (the computed backoff delay in ms when `will_retry`,
-//!   else `null`).
+//!   else `null`). Cancellation reported by the draw sets both retry flags
+//!   to false and uses sanitized error fields without partial content.
+//!   A stop before the draw emits no error for that draw.
 //!
 //!   ```json
 //!   {"event":"backend_error","ts":"2026-09-15T02:00:01Z","elapsed_ms":1002,
@@ -456,7 +458,7 @@
 //! - **`run_end`** — emitted exactly once per invocation, on every exit path
 //!   including a `?`-propagated [`crate::store::StoreError`]. Fields:
 //!   `outcome` (one of `"Finished"` | `"StoppedWithoutFinish"` |
-//!   `"MaxIterations"` | `"BudgetExhausted"` | `"BackendError"` — matching
+//!   `"MaxIterations"` | `"BudgetExhausted"` | `"Cancelled"` | `"BackendError"` — matching
 //!   talos's `outcome_str` byte for byte — or `"StoreError"`, transcript-only),
 //!   `disposition` (the [`crate::run_record::Disposition`] for `Finished`,
 //!   `null` otherwise), `detail` (the `BudgetExhausted` summary /

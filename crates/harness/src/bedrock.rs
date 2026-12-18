@@ -1144,6 +1144,7 @@ mod tests {
             max_tokens: 1024,
             temperature: Some(0.0),
             stop_sequences: vec!["STOP".to_string()],
+            effort: None,
         }
     }
 
@@ -1768,6 +1769,7 @@ mod tests {
             max_tokens: 512,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: None,

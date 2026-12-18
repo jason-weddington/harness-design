@@ -55,7 +55,7 @@
 //! |------|---------|
 //! | 0    | Task verified Done |
 //! | 10   | Task Blocked |
-//! | 20   | Task Failed, `StoppedWithoutFinish`, `MaxIterations`, or `BudgetExhausted` — including `FailureMode::Truncated` (a `max_tokens` cutoff) and `FailureMode::AnswerSchemaExhausted` (consecutive identical answer-schema rejections), which ride 20 under `Finished(Failed{..})` |
+//! | 20   | Task Failed, `StoppedWithoutFinish`, `MaxIterations`, `BudgetExhausted`, or `Cancelled` — including `FailureMode::Truncated` (a `max_tokens` cutoff) and `FailureMode::AnswerSchemaExhausted` (consecutive identical answer-schema rejections), which ride 20 under `Finished(Failed{..})` |
 //! | 30   | Task was already satisfied — gates green, nothing changed; NOT pushable |
 //! | 40   | Task produced a schema-validated Answer; NOT pushable |
 //! | 1    | Harness/infra error (bad spec, `BackendError`, store error, clap error) |
@@ -850,6 +850,7 @@ fn with_flagged_max_tokens(config: RunConfig, v: Option<u32>) -> RunConfig {
 /// | `Finished(Blocked{..})` | 10 |
 /// | `Finished(Failed{..})` (incl. `FailureMode::Truncated`, `FailureMode::AnswerSchemaExhausted`) | 20 |
 /// | `StoppedWithoutFinish` | 20 |
+/// | `Cancelled` | 20 |
 /// | `MaxIterations` | 20 |
 /// | `BudgetExhausted` | 20 |
 /// | `Finished(AlreadySatisfied{..})` | 30 |
@@ -874,6 +875,7 @@ fn exit_code(outcome: &LoopOutcome) -> i32 {
         LoopOutcome::Finished(Disposition::Answer { .. }) => 40,
         LoopOutcome::Finished(Disposition::Blocked { .. }) => 10,
         LoopOutcome::Finished(Disposition::Failed { .. })
+        | LoopOutcome::Cancelled { .. }
         | LoopOutcome::StoppedWithoutFinish
         | LoopOutcome::MaxIterations
         | LoopOutcome::BudgetExhausted { .. } => 20,
@@ -890,6 +892,7 @@ fn exit_code(outcome: &LoopOutcome) -> i32 {
 fn outcome_str(outcome: &LoopOutcome) -> &'static str {
     match outcome {
         LoopOutcome::Finished(_) => "Finished",
+        LoopOutcome::Cancelled { .. } => "Cancelled",
         LoopOutcome::StoppedWithoutFinish => "StoppedWithoutFinish",
         LoopOutcome::MaxIterations => "MaxIterations",
         LoopOutcome::BudgetExhausted { .. } => "BudgetExhausted",
@@ -1109,7 +1112,7 @@ fn num_ctx_source_for_record(r: &harness::ollama::NumCtxResolution) -> Option<St
 #[derive(Serialize)]
 struct RunSummary {
     /// Closed [`LoopOutcome`] discriminant — one of
-    /// `"Finished"`, `"StoppedWithoutFinish"`, `"MaxIterations"`,
+    /// `"Finished"`, `"StoppedWithoutFinish"`, `"MaxIterations"`, `"Cancelled"`,
     /// `"BudgetExhausted"`, `"BackendError"`.
     outcome: &'static str,
     /// The run's terminal [`Disposition`] (derived from the `LoopOutcome`).
@@ -3096,6 +3099,7 @@ mod tests {
     #[test]
     fn exit_code_stopped_without_finish_is_20() {
         assert_eq!(exit_code(&LoopOutcome::StoppedWithoutFinish), 20);
+        assert_eq!(exit_code(&LoopOutcome::Cancelled { partial: None }), 20);
     }
 
     #[test]
@@ -3123,10 +3127,14 @@ mod tests {
         assert_eq!(exit_code(&outcome), 1, "BackendError must be 1, never 20");
     }
 
-    // ---- outcome_str: all 5 literals -----------------------------------
+    // ---- outcome_str: all 6 literals -----------------------------------
 
     #[test]
-    fn outcome_str_covers_all_five_literals() {
+    fn outcome_str_covers_all_six_literals() {
+        assert_eq!(
+            outcome_str(&LoopOutcome::Cancelled { partial: None }),
+            "Cancelled"
+        );
         assert_eq!(
             outcome_str(&LoopOutcome::Finished(Disposition::Done {
                 summary: String::new(),
@@ -4294,8 +4302,8 @@ mod tests {
     }
 
     #[test]
-    fn summary_outcome_covers_all_five_literals() {
-        // Verify all five LoopOutcome discriminants appear in outcome_str.
+    fn summary_outcome_covers_all_six_literals() {
+        // Verify all six LoopOutcome discriminants appear in outcome_str.
         let cases: &[(&'static str, LoopOutcome)] = &[
             (
                 "Finished",
@@ -4306,6 +4314,7 @@ mod tests {
                 }),
             ),
             ("StoppedWithoutFinish", LoopOutcome::StoppedWithoutFinish),
+            ("Cancelled", LoopOutcome::Cancelled { partial: None }),
             ("MaxIterations", LoopOutcome::MaxIterations),
             (
                 "BudgetExhausted",

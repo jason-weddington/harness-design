@@ -90,6 +90,7 @@ pub fn somnus_sampling_params() -> SamplingParams {
         max_tokens: SOMNUS_MAX_TOKENS,
         temperature: None,
         stop_sequences: vec![],
+        effort: None,
     }
 }
 
@@ -529,6 +530,7 @@ mod tests {
                 max_tokens: 128_000,
                 temperature: None,
                 stop_sequences: vec![],
+                effort: None,
             }
         );
     }

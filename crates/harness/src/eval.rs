@@ -1188,6 +1188,7 @@ mod tests {
         // other terminal outcome means fail. Cover each non-Done outcome
         // explicitly so the contract is locked in.
         let task = finish_task();
+        assert!(!(task.success)(&LoopOutcome::Cancelled { partial: None }));
 
         // NoChecksConfigured is the eval-path Done: verify it passes.
         assert!((task.success)(&LoopOutcome::Finished(Disposition::Done {
@@ -1840,6 +1841,7 @@ mod tests {
     #[tokio::test]
     async fn coding_fix_predicate_requires_harness_verified_done() {
         let (task, _factory) = coding_fix_task(Path::new("/unused-for-predicate-only"));
+        assert!(!(task.success)(&LoopOutcome::Cancelled { partial: None }));
 
         // Accepts a Checks-verified GREEN Done — built via a REAL ChecksRunner on
         // a trivially-green command (no cargo, no network).

@@ -101,7 +101,7 @@ Token counts go to `AgentContext`: `n_input_tokens` = input + cache read + cache
 | key | value |
 |---|---|
 | `exit_code` | talos's exit code, or `None` if none was recorded (timeout, or the exec never ran). |
-| `outcome` | `run-summary.json` `outcome`: `Finished`, `StoppedWithoutFinish`, `MaxIterations`, `BudgetExhausted` or `BackendError`. |
+| `outcome` | `run-summary.json` `outcome`: `Finished`, `StoppedWithoutFinish`, `MaxIterations`, `BudgetExhausted`, `Cancelled`, or `BackendError`. |
 | `disposition` | the disposition variant: `Done`, `AlreadySatisfied`, `Answer`, `Blocked` or `Failed`. |
 | `claimed_done` | `disposition == "Done"`; `None` (not `False`) when there is no disposition. |
 | `iterations` | from the run summary. |
@@ -121,7 +121,7 @@ Token counts go to `AgentContext`: `n_input_tokens` = input + cache read + cache
 
 ### Exit codes and Invalid trials
 
-talos exit codes 0 (Done), 10 (Blocked), 20 (Failed / stopped / out of budget), 30 (AlreadySatisfied) and 40 (Answer) are outcomes, and the trial proceeds to the verifier normally. Exit code 1 (talos BackendError) and any other code raise `NonZeroAgentExitCodeError` with the tail of `talos-stderr.log` in the message.
+talos exit codes 0 (Done), 10 (Blocked), 20 (Failed / stopped / out of budget / Cancelled), 30 (AlreadySatisfied) and 40 (Answer) are outcomes, and the trial proceeds to the verifier normally. Exit code 1 (talos BackendError) and any other code raise `NonZeroAgentExitCodeError` with the tail of `talos-stderr.log` in the message.
 
 Harbor still runs the verifier after `NonZeroAgentExitCodeError`. Treat a trial whose `exception_info` is `NonZeroAgentExitCodeError` or `AgentTimeoutError`, or whose `metadata.talos.outcome` is `BackendError`, as an infra failure and report it as Invalid, not as a model failure.
 

@@ -579,6 +579,7 @@ fn outcome_one_liner(outcome: &LoopOutcome) -> String {
         LoopOutcome::Finished(Disposition::Failed { summary, .. }) => {
             format!("Failed — {summary}")
         }
+        LoopOutcome::Cancelled { .. } => "Cancelled".to_string(),
         LoopOutcome::StoppedWithoutFinish => "StoppedWithoutFinish".to_string(),
         LoopOutcome::MaxIterations => "MaxIterations".to_string(),
         LoopOutcome::BudgetExhausted { summary } => format!("BudgetExhausted — {summary}"),

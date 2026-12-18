@@ -423,6 +423,10 @@ pub struct RunConfig {
     /// compactions occur during the loop (`None` by default). Set via
     /// [`RunConfig::with_event_sink`].
     pub event_sink: Option<Arc<dyn EngineEventSink>>,
+    /// Optional cooperative stop signal for draws, retry waits and tool boundaries.
+    pub cancel: Option<model::CancelSignal>,
+    /// Optional reasoning effort requested on every model draw.
+    pub effort: Option<model::Effort>,
     /// Optional thread-safe inbox for injecting user messages mid-turn
     /// ("inject while busy", `None` by default). Set via
     /// [`RunConfig::with_turn_inbox`].
@@ -513,6 +517,10 @@ pub enum StopPolicy {
 /// progress to a UI while a turn or run is in flight.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    /// Provisional text from a draw. A retried draw can emit more at the same iteration.
+    TextDelta { iteration: u32, text: String },
+    /// Provisional reasoning from a draw, in callback order with text deltas.
+    ReasoningDelta { iteration: u32, text: String },
     /// A model turn completed and was appended to conversation history.
     AssistantTurn {
         /// 1-based logical iteration index within this invocation.
@@ -677,8 +685,24 @@ impl RunConfig {
             system_prompt: None,
             stop_policy: StopPolicy::RequireFinish,
             event_sink: None,
+            cancel: None,
+            effort: None,
             turn_inbox: None,
         }
+    }
+
+    /// Attach a signal that can stop the run at cooperative boundaries.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: model::CancelSignal) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Request reasoning effort from the backend on every draw.
+    #[must_use]
+    pub fn with_effort(mut self, effort: model::Effort) -> Self {
+        self.effort = Some(effort);
+        self
     }
 
     /// Attach a [`ChecksRunner`] — the loop will verify `finish(done)` claims
@@ -1515,6 +1539,11 @@ pub struct RunResult {
 /// doesn't compare; tests match on the variant instead.
 #[derive(Debug)]
 pub enum LoopOutcome {
+    /// The run was stopped cooperatively. Partial draws are returned only to
+    /// the caller and never committed to the conversation.
+    Cancelled {
+        partial: Option<Box<model::AssistantTurn>>,
+    },
     /// The agent called the `finish` tool AND the harness accepted the
     /// claim. Carries the post-verification [`Disposition`]; a `Done`
     /// here has evidence by construction (see [`Verification`]).
@@ -1587,6 +1616,10 @@ impl LoopOutcome {
             LoopOutcome::StoppedWithoutFinish => Disposition::Failed {
                 mode: FailureMode::StoppedWithoutFinish,
                 summary: "agent stopped generating tool calls without calling finish".to_string(),
+            },
+            LoopOutcome::Cancelled { .. } => Disposition::Failed {
+                mode: FailureMode::StoppedWithoutFinish,
+                summary: "run cancelled".to_string(),
             },
             LoopOutcome::BackendError(e) => Disposition::Failed {
                 mode: if e.is_retryable() {
@@ -2776,7 +2809,7 @@ pub async fn run(
 /// - For each non-`finish` tool call: [`Event::ToolCallStarted`] (before
 ///   execution) and [`Event::ToolCallResult`] (after execution) are appended.
 /// - At end of each loop iteration: a full checkpoint is written.
-/// - On every terminal path: [`Event::DispositionSet`] is appended, then a
+/// - On terminal paths that set a disposition, [`Event::DispositionSet`] is appended, then a
 ///   final checkpoint is written with `disposition` set.
 ///
 /// The first [`StoreError`] from any append or checkpoint immediately aborts
@@ -3160,6 +3193,7 @@ fn emit_run_end(
             Some(serde_json::to_value(disposition).unwrap_or(Value::Null)),
             None,
         ),
+        Ok(LoopOutcome::Cancelled { .. }) => ("Cancelled", None, None),
         Ok(LoopOutcome::StoppedWithoutFinish) => ("StoppedWithoutFinish", None, None),
         Ok(LoopOutcome::MaxIterations) => ("MaxIterations", None, None),
         Ok(LoopOutcome::BudgetExhausted { summary }) => {
@@ -4630,7 +4664,12 @@ async fn run_loop_body(
     // kept alongside the post-compaction series).
     let mut compaction = CompactionLoopState::default();
 
+    let cancel = config.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(model::CancelSignal::is_cancelled);
     for _ in 0..config.max_iterations {
+        if is_cancelled() {
+            return Ok(LoopOutcome::Cancelled { partial: None });
+        }
         // Wall-clock breach check: TOP of every loop iteration, BEFORE the
         // per-iteration output-cap re-resolution and before this pass's
         // `backend.turn`, so the budget is consulted before every model call.
@@ -4814,6 +4853,9 @@ async fn run_loop_body(
         // success — `attempts_made` is `attempt`'s value AT THE TIME of the
         // successful call, i.e. the number of PRIOR failed attempts.
         let turn_result = loop {
+            if is_cancelled() {
+                return Ok(LoopOutcome::Cancelled { partial: None });
+            }
             // Rebuilt per attempt so the `ContextLengthExceeded`
             // interception below can mutate `messages` between attempts:
             // the request borrows `messages`, so the borrow must end
@@ -4824,6 +4866,7 @@ async fn run_loop_body(
                 max_tokens: turn_cap,
                 temperature: None,
                 stop_sequences: Vec::new(),
+                effort: config.effort,
             };
             let req = TurnRequest {
                 system: Some(&system),
@@ -4832,13 +4875,30 @@ async fn run_loop_body(
                 params: &params,
             };
             let call_start = Instant::now();
-            let call_result = backend.turn(&req).await;
+            let call_result = if config.event_sink.is_some() || cancel.is_some() {
+                let on_delta = |delta| {
+                    if let Some(sink) = &config.event_sink {
+                        let iteration = stats.iterations;
+                        sink.on_event(match delta {
+                            model::StreamDelta::Text(text) => {
+                                EngineEvent::TextDelta { iteration, text }
+                            }
+                            model::StreamDelta::Reasoning(text) => {
+                                EngineEvent::ReasoningDelta { iteration, text }
+                            }
+                        });
+                    }
+                };
+                backend.turn_stream(&req, &on_delta, cancel).await
+            } else {
+                backend.turn(&req).await
+            };
             let call_latency = call_start.elapsed();
             match call_result {
                 Ok(turn) => break Ok((turn, attempt, call_latency)),
                 Err(err) => {
                     let retryable = err.is_retryable();
-                    let will_retry = retryable && attempt < config.max_retries;
+                    let will_retry = retryable && attempt < config.max_retries && !is_cancelled();
                     if writer.is_enabled() {
                         let retry_delay_ms = if will_retry {
                             Some(
@@ -4858,12 +4918,22 @@ async fn run_loop_body(
                                 "retryable": retryable,
                                 "will_retry": will_retry,
                                 "error": format!("{err}"),
-                                "error_debug": format!("{err:?}"),
+                                "error_debug": if matches!(err, model::BackendError::Cancelled { .. }) {
+                                    err.to_string()
+                                } else {
+                                    format!("{err:?}")
+                                },
                                 "latency_ms": u64::try_from(call_latency.as_millis())
                                     .unwrap_or(u64::MAX),
                                 "retry_delay_ms": retry_delay_ms,
                             }),
                         );
+                    }
+                    if let model::BackendError::Cancelled { partial } = err {
+                        return Ok(LoopOutcome::Cancelled { partial });
+                    }
+                    if is_cancelled() {
+                        return Ok(LoopOutcome::Cancelled { partial: None });
                     }
                     // `ContextLengthExceeded` interception (design 08, the
                     // error-path seam): a run that overruns the window
@@ -4932,7 +5002,16 @@ async fn run_loop_body(
                         continue;
                     }
                     if will_retry {
-                        sleep(retry_delay(config.retry_backoff_base, attempt)).await;
+                        let delay = retry_delay(config.retry_backoff_base, attempt);
+                        if let Some(cancel) = cancel {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return Ok(LoopOutcome::Cancelled { partial: None }),
+                                () = sleep(delay) => {}
+                            }
+                        } else {
+                            sleep(delay).await;
+                        }
                         attempt += 1;
                     } else {
                         break Err(err);
@@ -5181,6 +5260,9 @@ async fn run_loop_body(
             p.store.checkpoint(&ctx.rid, &ctx.record).await?;
         }
 
+        if is_cancelled() {
+            return Ok(LoopOutcome::Cancelled { partial: None });
+        }
         if calls.is_empty() {
             // PINNED SEAM — the Truncated terminal sits at the TOP of the
             // no-tool-call block, BEFORE the finish-recovery nudge guard: a
@@ -5429,6 +5511,9 @@ async fn run_loop_body(
         // tree-counter reset) AND clears `last_gate_green`.
         let mut mutated_this_iter: bool = false;
         for call in &calls {
+            if is_cancelled() {
+                return Ok(LoopOutcome::Cancelled { partial: None });
+            }
             // ---- disorientation telemetry (design 08), on the CALL ----
             // Repeated-work signal: hash EVERY dispatched call
             // (`(tool_name, input.to_string())`) into the live set, and —
@@ -5457,6 +5542,18 @@ async fn run_loop_body(
                 stats.compaction_elided_rereads += 1;
             }
 
+            if let Some(sink) = &config.event_sink {
+                sink.on_event(EngineEvent::ToolCallStarted {
+                    iteration: stats.iterations,
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
+            }
+            if is_cancelled() {
+                return Ok(LoopOutcome::Cancelled { partial: None });
+            }
+
             // Only the FIRST accepted finish in a batch gets to terminate;
             // a later finish (or a finish while one is already accepted)
             // still executes as a normal tool invocation so its
@@ -5467,14 +5564,6 @@ async fn run_loop_body(
                 && call.name == FINISH_TOOL_NAME
                 && finish.is_none()
             {
-                if let Some(sink) = &config.event_sink {
-                    sink.on_event(EngineEvent::ToolCallStarted {
-                        iteration: stats.iterations,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        input: call.input.clone(),
-                    });
-                }
                 let call_start = Instant::now();
                 let outcome = handle_finish_call(
                     &call.id,
@@ -5621,14 +5710,6 @@ async fn run_loop_body(
             } else {
                 // Non-finish tool call: append ToolCallStarted before invoke,
                 // ToolCallResult after invoke (log-then-snapshot discipline).
-                if let Some(sink) = &config.event_sink {
-                    sink.on_event(EngineEvent::ToolCallStarted {
-                        iteration: stats.iterations,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        input: call.input.clone(),
-                    });
-                }
                 if let (Some(ctx), Some(p)) = (persist.as_ref(), persistence) {
                     p.store
                         .append_event(
@@ -5644,6 +5725,9 @@ async fn run_loop_body(
                 }
 
                 let call_start = Instant::now();
+                if is_cancelled() {
+                    return Ok(LoopOutcome::Cancelled { partial: None });
+                }
                 let result = tools.invoke(&call.name, call.input.clone(), ctx).await;
                 if tools.get(&call.name).is_some_and(|t| t.is_mcp()) {
                     stats.mcp_tool_calls += 1;
@@ -5737,6 +5821,9 @@ async fn run_loop_body(
                     }
                 }
             }
+        }
+        if is_cancelled() {
+            return Ok(LoopOutcome::Cancelled { partial: None });
         }
         if finish.is_none() {
             let injected = config
@@ -5956,6 +6043,10 @@ async fn run_loop_body(
             ctx.record.budgets.consumed = budget_consumed_now(&initial_consumed, stats);
             p.store.checkpoint(&ctx.rid, &ctx.record).await?;
         }
+    }
+
+    if is_cancelled() {
+        return Ok(LoopOutcome::Cancelled { partial: None });
     }
 
     // Post-loop wall-clock breach check: the top-of-loop check leaves no
@@ -8480,6 +8571,21 @@ mod tests {
     #[test]
     fn into_disposition_maps_all_arms() {
         use crate::model::{BackendError, TerminalKind, TransientKind};
+
+        let partial = turn_with(
+            vec![ContentBlock::Text("partial marker".into())],
+            StopReason::EndTurn,
+        );
+        assert_eq!(
+            LoopOutcome::Cancelled {
+                partial: Some(Box::new(partial))
+            }
+            .into_disposition(),
+            Disposition::Failed {
+                mode: FailureMode::StoppedWithoutFinish,
+                summary: "run cancelled".into()
+            }
+        );
 
         // Finished(d) → d (pass-through)
         let d = Disposition::Done {
@@ -21790,6 +21896,528 @@ mod tests {
     impl super::EngineEventSink for RecordingEventSink {
         fn on_event(&self, event: super::EngineEvent) {
             self.events.lock().expect("lock").push(event);
+        }
+    }
+
+    #[derive(Default)]
+    struct DrawRecorder {
+        draws: Mutex<Vec<(bool, bool, Option<model::Effort>)>>,
+        scripted_retry: bool,
+        emitted: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl ModelBackend for DrawRecorder {
+        async fn turn(&self, req: &model::TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+            self.draws
+                .lock()
+                .unwrap()
+                .push((false, false, req.params.effort));
+            Ok(turn_with(vec![], StopReason::EndTurn))
+        }
+
+        async fn turn_stream(
+            &self,
+            req: &model::TurnRequest<'_>,
+            on_delta: &(dyn Fn(model::StreamDelta) + Send + Sync),
+            cancel: Option<&model::CancelSignal>,
+        ) -> Result<AssistantTurn, BackendError> {
+            let first = {
+                let mut draws = self.draws.lock().unwrap();
+                let first = draws.is_empty();
+                draws.push((true, cancel.is_some(), req.params.effort));
+                first
+            };
+            if !self.scripted_retry {
+                return Ok(turn_with(vec![], StopReason::EndTurn));
+            }
+            let text = if first {
+                "abandoned marker"
+            } else {
+                "accepted text"
+            };
+            on_delta(model::StreamDelta::Text(text.into()));
+            on_delta(model::StreamDelta::Reasoning("thinking".into()));
+            self.emitted.notify_one();
+            self.release.notified().await;
+            if first {
+                Err(BackendError::Transient {
+                    kind: TransientKind::Network,
+                    retry_after: None,
+                })
+            } else {
+                Ok(turn_with(
+                    vec![ContentBlock::Text(text.into())],
+                    StopReason::EndTurn,
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_draws_by_sink_and_signal_and_passes_effort() {
+        for (sink, cancel, effort) in [
+            (false, false, None),
+            (false, false, Some(model::Effort::Low)),
+            (true, false, None),
+            (false, true, None),
+            (true, true, None),
+        ] {
+            let backend = DrawRecorder::default();
+            let mut cfg = RunConfig::new("task", 1);
+            if sink {
+                cfg = cfg.with_event_sink(Arc::new(RecordingEventSink::default()));
+            }
+            if cancel {
+                cfg = cfg.with_cancel(model::CancelSignal::new());
+            }
+            if let Some(effort) = effort {
+                cfg = cfg.with_effort(effort);
+            }
+            run(&backend, &ToolRegistry::new(), &ToolCtx::stub(), &cfg).await;
+            assert_eq!(
+                backend.draws.into_inner().unwrap(),
+                [(sink || cancel, cancel, effort)]
+            );
+        }
+    }
+
+    fn stream_test_persistence() -> Persistence {
+        Persistence {
+            store: Arc::new(SqliteRunStore::open_in_memory().unwrap()),
+            task_id: "stream-test".into(),
+            attempt_n: 1,
+            model_label: "test".into(),
+            backend_settings: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_retry_exposes_live_deltas_but_only_commits_success() {
+        use super::EngineEvent::{AssistantTurn as TurnEvent, ReasoningDelta, TextDelta};
+        let backend = DrawRecorder {
+            scripted_retry: true,
+            ..DrawRecorder::default()
+        };
+        let sink = Arc::new(RecordingEventSink::default());
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stream.jsonl");
+        let cfg = RunConfig::new("task", 1)
+            .with_effort(model::Effort::High)
+            .with_event_sink(sink.clone())
+            .with_retry_backoff_base(Duration::ZERO)
+            .with_transcript(path.clone(), "test");
+        let persistence = stream_test_persistence();
+        let tools = ToolRegistry::new();
+        let ctx = ToolCtx::stub();
+        let inspect = async {
+            for (offset, expected) in [(0, "abandoned marker"), (2, "accepted text")] {
+                backend.emitted.notified().await;
+                {
+                    let events = sink.events.lock().unwrap();
+                    assert!(matches!(&events[offset..], [
+                        TextDelta { iteration: 1, text },
+                        ReasoningDelta { iteration: 1, text: reasoning }
+                    ] if text == expected && reasoning == "thinking"));
+                }
+                backend.release.notify_one();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                super::run_turn(&backend, &tools, &ctx, &cfg, &persistence),
+                inspect
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert!(matches!(result.outcome, LoopOutcome::StoppedWithoutFinish));
+        assert_eq!(result.stats.input_tokens, u64::from(usage().input_tokens));
+        assert_eq!(result.stats.output_tokens, u64::from(usage().output_tokens));
+        assert_eq!(
+            backend.draws.into_inner().unwrap(),
+            [(true, false, Some(model::Effort::High)); 2]
+        );
+        {
+            let events = sink.events.lock().unwrap();
+            assert!(
+                matches!(&events[4..], [TurnEvent { iteration: 1, text, .. }] if text == "accepted text")
+            );
+        }
+        let lines = read_transcript_lines(&path);
+        let responses: Vec<_> = lines
+            .iter()
+            .filter(|line| line["event"] == "model_response")
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["attempts"], 2);
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("abandoned marker")
+        );
+        let record = persistence
+            .store
+            .load("stream-test:1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.messages,
+            [
+                Message::User {
+                    content: vec![UserBlock::Text("task".into())]
+                },
+                Message::Assistant {
+                    content: vec![ContentBlock::Text("accepted text".into())]
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_draw_returns_partial_without_tools_retries_or_transcript_content() {
+        let partial = turn_with(
+            vec![
+                ContentBlock::Text("partial marker".into()),
+                tool_call("partial-tool", "echo", serde_json::json!({"text": "never"})),
+            ],
+            StopReason::ToolUse,
+        );
+        for interactive in [false, true] {
+            let backend = MockBackend::new(vec![Err(BackendError::Cancelled {
+                partial: Some(Box::new(partial.clone())),
+            })]);
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("cancelled.jsonl");
+            let sink = Arc::new(RecordingEventSink::default());
+            let cfg = RunConfig::new("task", 3)
+                .with_event_sink(sink.clone())
+                .with_retry_backoff_base(Duration::from_mins(1))
+                .with_transcript(path.clone(), "test");
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+            let persistence = stream_test_persistence();
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                if interactive {
+                    super::run_turn(&backend, &tools, &ctx, &cfg, &persistence)
+                        .await
+                        .unwrap()
+                } else {
+                    run(&backend, &tools, &ctx, &cfg).await
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(result.outcome, LoopOutcome::Cancelled { partial: Some(turn) } if *turn == partial)
+            );
+            assert_eq!(backend.calls(), 1);
+            assert!(sink.events.lock().unwrap().is_empty());
+            let lines = read_transcript_lines(&path);
+            let errors: Vec<_> = lines
+                .iter()
+                .filter(|line| line["event"] == "backend_error")
+                .collect();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0]["retryable"], false);
+            assert_eq!(errors[0]["will_retry"], false);
+            assert!(errors[0]["retry_delay_ms"].is_null());
+            assert!(!lines.iter().any(|line| line["event"] == "model_response"
+                || line.to_string().contains("partial marker")));
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line["event"] == "run_end")
+                    .count(),
+                1
+            );
+            let end = lines.last().unwrap();
+            assert_eq!(end["outcome"], "Cancelled");
+            assert!(end["detail"].is_null() && end["disposition"].is_null());
+            assert!(
+                persistence
+                    .store
+                    .list_events("stream-test:1")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                persistence
+                    .store
+                    .load("stream-test:1")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_before_draw_or_during_backoff_prevents_another_attempt() {
+        for pre_cancel in [true, false] {
+            let cancel = model::CancelSignal::new();
+            let backend = MockBackend::new(vec![Err(BackendError::Transient {
+                kind: TransientKind::Network,
+                retry_after: None,
+            })]);
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("retry.jsonl");
+            let cfg = RunConfig::new("task", 3)
+                .with_cancel(cancel.clone())
+                .with_change_observer(Arc::new(StubChangeObserver::new(vec![])))
+                .with_retry_backoff_base(Duration::from_mins(1))
+                .with_transcript(path.clone(), "test");
+            let tools = ToolRegistry::new();
+            let ctx = ToolCtx::stub();
+            let mut execution = std::pin::pin!(run(&backend, &tools, &ctx, &cfg));
+            if pre_cancel {
+                cancel.cancel();
+            } else {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(execution.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(backend.calls(), 1, "first failed draw entered backoff");
+                cancel.cancel();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), execution)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result.outcome,
+                LoopOutcome::Cancelled { partial: None }
+            ));
+            assert_eq!(backend.calls(), u32::from(!pre_cancel));
+            assert_eq!(
+                read_transcript_lines(&path)
+                    .iter()
+                    .filter(|line| line["event"] == "backend_error")
+                    .count(),
+                usize::from(!pre_cancel)
+            );
+        }
+    }
+
+    struct PendingDraw(tokio::sync::Notify);
+
+    #[async_trait]
+    impl ModelBackend for PendingDraw {
+        async fn turn(&self, _req: &model::TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_first_conversation_draw_leaves_no_record() {
+        let backend = PendingDraw(tokio::sync::Notify::new());
+        let cancel = model::CancelSignal::new();
+        let cfg = RunConfig::new("task", 3).with_cancel(cancel.clone());
+        let persistence = stream_test_persistence();
+        let tools = ToolRegistry::new();
+        let ctx = ToolCtx::stub();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                super::run_turn(&backend, &tools, &ctx, &cfg, &persistence),
+                async {
+                    backend.0.notified().await;
+                    cancel.cancel();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result.unwrap().outcome,
+            LoopOutcome::Cancelled { partial: None }
+        ));
+        assert!(
+            persistence
+                .store
+                .load("stream-test:1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            persistence
+                .store
+                .list_events("stream-test:1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[derive(Debug)]
+    struct CancelAtToolEvent {
+        signal: model::CancelSignal,
+        at_start: bool,
+        recorded: RecordingEventSink,
+    }
+
+    impl super::EngineEventSink for CancelAtToolEvent {
+        fn on_event(&self, event: super::EngineEvent) {
+            if (self.at_start && matches!(event, super::EngineEvent::ToolCallStarted { .. }))
+                || (!self.at_start && matches!(event, super::EngineEvent::ToolCallResult { .. }))
+            {
+                self.signal.cancel();
+            }
+            self.recorded.on_event(event);
+        }
+    }
+
+    fn cancel_at_tool(at_start: bool) -> Arc<CancelAtToolEvent> {
+        Arc::new(CancelAtToolEvent {
+            signal: model::CancelSignal::new(),
+            at_start,
+            recorded: RecordingEventSink::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn require_finish_cancels_at_tool_start_or_before_second_call() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("executed");
+        for (at_start, first_tool) in [(true, "bash"), (true, "finish"), (false, "echo")] {
+            let sink = cancel_at_tool(at_start);
+            let checks = ChecksRunner::new(
+                CheckCommand {
+                    program: "touch".into(),
+                    args: vec![marker.display().to_string()],
+                },
+                dir.path().to_path_buf(),
+                Duration::from_secs(5),
+            );
+            let cfg = RunConfig::new("task", 2)
+                .with_checks(checks)
+                .with_cancel(sink.signal.clone())
+                .with_event_sink(sink.clone());
+            let finish_args = serde_json::json!({"disposition": "done", "summary": "done"});
+            let first_args = match first_tool {
+                "finish" => finish_args.clone(),
+                "bash" => serde_json::json!({"command": format!("touch {}", marker.display())}),
+                _ => serde_json::json!({"text": "first"}),
+            };
+            let backend = MockBackend::from_turns(vec![turn_with(
+                vec![
+                    tool_call("first", first_tool, first_args),
+                    tool_call("second", "finish", finish_args),
+                ],
+                StopReason::ToolUse,
+            )]);
+            let mut tools = registry_with_finish_and_echo();
+            tools.register("bash", Arc::new(crate::tools::bash::BashTool));
+            let result = run(&backend, &tools, &git_ctx(dir.path()), &cfg).await;
+            assert!(matches!(
+                result.outcome,
+                LoopOutcome::Cancelled { partial: None }
+            ));
+            assert!(!marker.exists());
+            let events = sink.recorded.events.lock().unwrap();
+            let starts: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    super::EngineEvent::ToolCallStarted { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts, ["first"]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, super::EngineEvent::ToolCallResult { .. }))
+                    .count(),
+                usize::from(!at_start)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_reconciles_completed_and_unstarted_tools_after_cancel() {
+        for call_count in [1, 2] {
+            let sink = cancel_at_tool(false);
+            let calls = (1..=call_count)
+                .map(|n| tool_call(&format!("call-{n}"), "echo", serde_json::json!({"n": n})))
+                .collect();
+            let backend = MockBackend::from_turns(vec![turn_with(calls, StopReason::ToolUse)]);
+            let cfg = RunConfig::new("initial", 1)
+                .with_cancel(sink.signal.clone())
+                .with_event_sink(sink.clone());
+            let persistence = stream_test_persistence();
+            let store = &persistence.store;
+            let rid = "stream-test:1";
+            let tools = registry_with_finish_and_echo();
+            let ctx = ToolCtx::stub();
+            let result = super::run_turn(&backend, &tools, &ctx, &cfg, &persistence)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result.outcome,
+                LoopOutcome::Cancelled { partial: None }
+            ));
+            let record = store.load(rid).await.unwrap().unwrap();
+            assert!(record.disposition.is_none());
+            let events = store.list_events(rid).await.unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::DispositionSet { .. }))
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolCallStarted { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolCallResult { .. }))
+                    .count(),
+                1
+            );
+            assert!(!sink.recorded.events.lock().unwrap().iter().any(|event| matches!(event, super::EngineEvent::ToolCallStarted { call_id, .. } if call_id == "call-2")));
+
+            let next = MockBackend::from_turns(vec![turn_with(vec![], StopReason::EndTurn)]);
+            let cfg = RunConfig::new("continue", 1);
+            let result = super::run_turn(&next, &tools, &ctx, &cfg, &persistence)
+                .await
+                .unwrap();
+            assert!(matches!(result.outcome, LoopOutcome::StoppedWithoutFinish));
+            let messages = next.messages_seen();
+            let Some(Message::User { content }) = messages[0].last() else {
+                panic!("expected results and continuation input");
+            };
+            assert_eq!(content.len(), call_count + 1);
+            assert!(
+                matches!(&content[0], UserBlock::ToolResult { call_id, content, is_error: false, .. }
+                if call_id == "call-1" && content == "{\"n\":1}")
+            );
+            if call_count == 2 {
+                assert!(
+                    matches!(&content[1], UserBlock::ToolResult { call_id, is_error: true, .. } if call_id == "call-2")
+                );
+            }
+            assert_eq!(content.last(), Some(&UserBlock::Text("continue".into())));
+            let events = store.list_events(rid).await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolCallStarted { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolCallResult { .. }))
+                    .count(),
+                1
+            );
         }
     }
 

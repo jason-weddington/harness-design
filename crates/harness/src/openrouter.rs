@@ -505,6 +505,7 @@ mod tests {
             max_tokens: 123,
             temperature: Some(0.7),
             stop_sequences: vec!["ignored".into()],
+            effort: None,
         }
     }
     fn response() -> Value {
@@ -1057,6 +1058,7 @@ mod image_tests {
             max_tokens: 123,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = crate::model::TurnRequest {
             system: None,
@@ -1138,6 +1140,7 @@ mod image_tests {
             max_tokens: 123,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = crate::model::TurnRequest {
             system: None,
@@ -1209,6 +1212,7 @@ mod document_tests {
             max_tokens: 123,
             temperature: None,
             stop_sequences: vec![],
+            effort: None,
         };
         let req = TurnRequest {
             system: None,
