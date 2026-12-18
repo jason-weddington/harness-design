@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.19.0 - 2026-12-18
+#### Features
+- (**anthropic**) implement SSE turn_stream, cancel, and output_config.effort - (9f8ea7e) - vortac-dispatch
+- (**bedrock**) implement turn_stream via converse_stream, cancel, and effort - (785c5c1) - vortac-dispatch
+- (**harness**) add streaming turn_stream, cooperative cancellation, and effort contract - (524681e) - vortac-dispatch
+- (**ollama**) implement NDJSON turn_stream, cancel, and effort mapping - (7a7cf02) - vortac-dispatch
+- (**openrouter**) implement SSE turn_stream, cancel, and effort - (92c9631) - vortac-dispatch
+
+- - -
+
 ## 0.18.0 - 2026-12-03
 #### Features
 - (**anthropic**) add 5.5 and dated-snapshot model IDs to output_cap_for_model - (1a2f3d3) - Jason Weddington
