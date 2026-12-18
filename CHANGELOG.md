@@ -2,6 +2,36 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.18.0 - 2026-12-03
+#### Features
+- (**anthropic**) add 5.5 and dated-snapshot model IDs to output_cap_for_model - (1a2f3d3) - Jason Weddington
+- (**bedrock**) add Amazon Ergo-1.0 (global.amazon.ergo-1.0) support and eval wiring - (5440415) - vortac-dispatch
+- (**engine**) resume a finished run with a new user message under the same run_id - (7123f28) - Jason Weddington, *Claude Opus 5.5*
+- (**harness**) read_file handles PDFs: native document blocks on Anthropic and Bedrock, bounded text extraction fallback for other providers - (860dbc3) - vortac-dispatch
+- (**harness**) image-aware read_file, tool results carry image blocks through the Anthropic, OpenRouter, Ollama and Bedrock backends - (9b8adca) - vortac-dispatch
+- (**harness**) OpenRouterBackend, a ModelBackend over OpenRouter's /chat/completions - (8f7fdb4) - vortac-dispatch
+- (**harness**) add TurnInbox mid-turn injection seam and fix ollama tool-result wire order - (7ca78c6) - Jason Weddington
+- (**harness**) add interactive turn seams, event sink, and rusqlite 0.39 - (e1394e5) - Jason Weddington
+- (**ollama**) optional TALOS_OLLAMA_KEEP_ALIVE passthrough so talos-qwen frees the GPU when idle - (9e0decd) - Jason Weddington, *Claude Opus 5.5*
+#### Bug Fixes
+- (**bedrock**) canonicalize Converse request JSON before signing to preserve prompt cache - (01da574) - vortac-dispatch
+- (**deps**) bump rusqlite to =0.41 (bundled SQLite 3.54.1) for RUSTSEC-2026-0459 - (e25827c) - Jason Weddington
+- (**engine**) compact before the derived output cap falls to its floor on small context windows - (b122189) - Jason Weddington, *Claude Opus 5.5*
+- (**ollama**) clamp the derived max_tokens so cloud models with an output cap don't reject turn 1 - (2c6b7ed) - Jason Weddington, *Claude Opus 5.5*
+- (**tool**) remove ToolCtx::stub temp workspaces on drop instead of leaking one per process - (bf6bb7b) - Jason Weddington, *Claude Opus 5.5*
+- bump ctutils and tokio past RUSTSEC-2026-0385 and RUSTSEC-2026-0386 - (233f5da) - Jason Weddington, *Claude Opus 5.5*
+#### Documentation
+- add AGENTS.md with the repo's current workflow, gates and release steps - (bfc52b7) - Jason Weddington, *Claude Sonnet 5.5*
+- add beam:cloud (talos-beam) pricing link and smoke note to CLAUDE.md - (d647696) - Jason Weddington
+- the billing rule decides the groom pool; talos-groom is the crunch path - (92803c8) - Jason Weddington, *Claude Opus 5.5*
+- groom with talos-flow on deepseek-v4.1-flash until the Anthropic week resets - (fdd0a4a) - Jason Weddington, *Claude Opus 5.5*
+- note deepseek-v4.1-flash output cap - (8a3d7a0) - Jason Weddington, *Claude Opus 5.5*
+- link Ollama cloud model pages for pricing re-checks - (9d1f4f3) - Jason Weddington, *Claude Opus 5.5*
+#### Refactoring
+- (**harness**) remove built-in memory and personal_kb modules - (e5ccd3e) - Jason Weddington
+
+- - -
+
 ## 0.17.0 - 2026-10-21
 #### Features
 - (**bedrock**) move the Bedrock backend to Claude Haiku/Sonnet/Opus 5.5 and round-trip signed reasoning - (7df4de9) - Jason Weddington, *Claude Opus 5.5*
