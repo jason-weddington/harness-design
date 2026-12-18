@@ -5,10 +5,9 @@
 //!
 //! ## Scope
 //!
-//! Non-streaming only (this slice). A single [`ModelBackend::turn`] call POSTs
-//! `{base_url}/api/chat` with `"stream": false`, awaits the full JSON
-//! response, and translates Ollama's native chat shape into the normalized
-//! types in [`crate::model`]. Streaming/SSE, structured outputs (`format`),
+//! Both turn methods POST to `{base_url}/api/chat`. [`ModelBackend::turn`]
+//! reads a single JSON response. [`ModelBackend::turn_stream`] consumes
+//! NDJSON and can cancel an in-flight response. Structured outputs (`format`),
 //! the OpenAI-compat `/v1` path, and capability discovery via `/api/tags` and
 //! `/api/ps` are out of scope here. Context-length resolution IS in scope:
 //! the shared [`resolve_num_ctx`] (built on the `POST /api/show` probe
@@ -38,9 +37,9 @@
 //! - **No community Ollama SDK.** `reqwest` + `serde` only — the same
 //!   anti-corruption argument as the Anthropic adapter: a third-party SDK just
 //!   adds another shape to translate and another supply-chain surface.
-//! - **`"stream": false` is always explicit.** Ollama defaults `/api/chat` to
-//!   *streaming*; a missing `stream` field would hand us an NDJSON stream this
-//!   slice can't parse. The field is emitted on every request.
+//! - **Always set `stream` explicitly.** The buffered turn sends `false`
+//!   and the streaming turn sends `true`. Per-call effort overrides the
+//!   configured `think` level on both paths.
 //! - **Model id is constructor config, never hardcoded.** [`OllamaBackend::new`]
 //!   takes the model id (e.g. `glm-5.3:cloud` on cloud, a `qwen3.6`-family tag
 //!   locally); the wire never carries a literal.
@@ -89,8 +88,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    self, AssistantTurn, BackendError, ContentBlock, Message, ModelBackend, StopReason,
-    TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
+    self, AssistantTurn, BackendError, CancelSignal, ContentBlock, Effort, Message, ModelBackend,
+    StopReason, StreamDelta, TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage,
+    UserBlock,
 };
 
 // ============================================================================
@@ -193,7 +193,7 @@ impl std::str::FromStr for KeepAlive {
 /// The variants serialize to the exact wire forms Ollama accepts:
 /// [`Self::Off`] → `false`, [`Self::On`] → `true`, and the graded levels to
 /// the strings `"low"`, `"medium"`, `"high"`, `"max"`. The field is **omitted
-/// entirely** when [`OllamaBackend::with_think`] was never called — see
+/// entirely** unless configured via [`OllamaBackend::with_think`] or per-call effort — see
 /// [`RequestBody::think`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkLevel {
@@ -335,8 +335,8 @@ impl OllamaBackend {
         self
     }
 
-    /// Set the reasoning depth (the `think` request field). When never called,
-    /// the field is omitted from the wire entirely.
+    /// Set the default reasoning depth (the `think` request field). Per-call
+    /// effort takes precedence.
     #[must_use]
     pub fn with_think(mut self, think: ThinkLevel) -> Self {
         self.think = Some(think);
@@ -455,13 +455,101 @@ impl ModelBackend for OllamaBackend {
     }
 
     async fn turn(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+        let response = self
+            .chat_request(req, false)?
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(&e))?;
+        let status = response.status();
+        let body_text = response.text().await.map_err(|e| map_reqwest_error(&e))?;
+
+        if !status.is_success() {
+            return Err(map_error_status(status, &body_text));
+        }
+
+        let parsed: ResponseBody =
+            serde_json::from_str(&body_text).map_err(|e| BackendError::Protocol {
+                message: format!("response body not parseable: {e}"),
+                raw: Some(body_text),
+            })?;
+
+        Ok(map_response(parsed))
+    }
+
+    async fn turn_stream(
+        &self,
+        req: &TurnRequest<'_>,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AssistantTurn, BackendError> {
+        let mut message = ResponseMessage::default();
+        let draw = async {
+            let mut response = self
+                .chat_request(req, true)?
+                .send()
+                .await
+                .map_err(|e| map_reqwest_error(&e))?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.map_err(|e| map_reqwest_error(&e))?;
+                return Err(map_error_status(status, &body));
+            }
+
+            let mut line = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| map_reqwest_error(&e))? {
+                for fragment in chunk.split_inclusive(|&byte| byte == b'\n') {
+                    line.extend_from_slice(fragment);
+                    if fragment.ends_with(b"\n") {
+                        if let Some(turn) = consume_line(&line, &mut message, on_delta, cancel)? {
+                            return Ok(turn);
+                        }
+                        line.clear();
+                    }
+                }
+            }
+            consume_line(&line, &mut message, on_delta, cancel)?.ok_or_else(|| {
+                BackendError::Protocol {
+                    message: "Ollama stream ended before done".into(),
+                    raw: None,
+                }
+            })
+        };
+
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(cancelled_turn(&mut message)),
+                result = draw => result,
+            }
+        } else {
+            draw.await
+        }
+    }
+}
+
+impl OllamaBackend {
+    fn chat_request(
+        &self,
+        req: &TurnRequest<'_>,
+        stream: bool,
+    ) -> Result<reqwest::RequestBuilder, BackendError> {
         // Build first: request assembly is fallible (an unresolvable
         // tool-result `call_id` is a Protocol error we must catch *before*
         // touching the network).
-        let body = build_request_body(
+        let think = req
+            .params
+            .effort
+            .map(|effort| match effort {
+                Effort::Low => ThinkLevel::Low,
+                Effort::Medium => ThinkLevel::Medium,
+                Effort::High => ThinkLevel::High,
+                Effort::Max => ThinkLevel::Max,
+            })
+            .or(self.think);
+        let mut body = build_request_body(
             &self.model,
             self.num_ctx,
-            self.think,
+            think,
             self.keep_alive.as_ref(),
             self.vision,
             req,
@@ -489,27 +577,14 @@ impl ModelBackend for OllamaBackend {
             return Err(BackendError::ContextLengthExceeded);
         }
 
+        body.stream = stream;
         let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
         let mut builder = self.client.post(&url).json(&body);
         if let Some(key) = &self.api_key {
             builder = builder.header("authorization", format!("Bearer {key}"));
         }
 
-        let response = builder.send().await.map_err(|e| map_reqwest_error(&e))?;
-        let status = response.status();
-        let body_text = response.text().await.map_err(|e| map_reqwest_error(&e))?;
-
-        if !status.is_success() {
-            return Err(map_error_status(status, &body_text));
-        }
-
-        let parsed: ResponseBody =
-            serde_json::from_str(&body_text).map_err(|e| BackendError::Protocol {
-                message: format!("response body not parseable: {e}"),
-                raw: Some(body_text.clone()),
-            })?;
-
-        Ok(map_response(parsed))
+        Ok(builder)
     }
 }
 
@@ -891,12 +966,11 @@ pub async fn resolve_num_ctx(
 struct RequestBody<'a> {
     model: &'a str,
     messages: Vec<WireMessage<'a>>,
-    /// Always `false` this slice — Ollama defaults `/api/chat` to streaming,
-    /// so the field must be present and explicit.
+    /// Explicit on both paths because Ollama defaults to streaming.
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<Value>>,
-    /// Omitted entirely when [`OllamaBackend::with_think`] was never called.
+    /// Omitted when neither per-call effort nor a default level is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<ThinkLevel>,
     /// Top-level (never inside `options`); omitted unless set.
@@ -1195,6 +1269,12 @@ fn estimate_prompt_tokens(body: &RequestBody) -> usize {
 #[derive(Deserialize)]
 struct ResponseBody {
     message: ResponseMessage,
+    #[serde(flatten)]
+    usage_and_stop: ResponseMetadata,
+}
+
+#[derive(Default, Deserialize)]
+struct ResponseMetadata {
     #[serde(default)]
     done_reason: Option<String>,
     #[serde(default)]
@@ -1208,7 +1288,7 @@ struct ResponseBody {
     prompt_eval_cached_count: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ResponseMessage {
     #[serde(default)]
     content: String,
@@ -1230,6 +1310,86 @@ struct ResponseToolCallFunction {
     // parse. Default to `null` if a model ever omits it.
     #[serde(default)]
     arguments: Value,
+}
+
+#[derive(Deserialize)]
+struct StreamFrame {
+    #[serde(default)]
+    done: bool,
+    error: Option<String>,
+    message: Option<ResponseMessage>,
+    #[serde(flatten)]
+    usage_and_stop: ResponseMetadata,
+}
+
+fn consume_line(
+    line: &[u8],
+    message: &mut ResponseMessage,
+    on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+    cancel: Option<&CancelSignal>,
+) -> Result<Option<AssistantTurn>, BackendError> {
+    check_cancel(cancel, message)?;
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+
+    let protocol_error = |message| BackendError::Protocol {
+        message,
+        raw: Some(String::from_utf8_lossy(line).into_owned()),
+    };
+    let frame: StreamFrame = serde_json::from_slice(line)
+        .map_err(|e| protocol_error(format!("Ollama stream record not parseable: {e}")))?;
+    if let Some(error) = frame.error {
+        return Err(protocol_error(error));
+    }
+
+    if let Some(part) = frame.message {
+        if let Some(thinking) = part.thinking.filter(|text| !text.is_empty()) {
+            message
+                .thinking
+                .get_or_insert_with(String::new)
+                .push_str(&thinking);
+            on_delta(StreamDelta::Reasoning(thinking));
+            check_cancel(cancel, message)?;
+        }
+        if !part.content.is_empty() {
+            message.content.push_str(&part.content);
+            on_delta(StreamDelta::Text(part.content));
+            check_cancel(cancel, message)?;
+        }
+        message.tool_calls.extend(part.tool_calls);
+    }
+
+    Ok(frame.done.then(|| {
+        map_response(ResponseBody {
+            message: std::mem::take(message),
+            usage_and_stop: frame.usage_and_stop,
+        })
+    }))
+}
+
+fn check_cancel(
+    cancel: Option<&CancelSignal>,
+    message: &mut ResponseMessage,
+) -> Result<(), BackendError> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(cancelled_turn(message));
+    }
+    Ok(())
+}
+
+fn cancelled_turn(message: &mut ResponseMessage) -> BackendError {
+    let partial = (message.thinking.is_some() || !message.content.is_empty()).then(|| {
+        Box::new(map_response(ResponseBody {
+            message: ResponseMessage {
+                content: std::mem::take(&mut message.content),
+                thinking: message.thinking.take(),
+                tool_calls: Vec::new(),
+            },
+            usage_and_stop: ResponseMetadata::default(),
+        }))
+    });
+    BackendError::Cancelled { partial }
 }
 
 /// Build the stderr warning emitted when Ollama reports
@@ -1306,13 +1466,14 @@ fn map_response(body: ResponseBody) -> AssistantTurn {
 
     // One total rule: `prompt_eval_count` is the TOTAL prompt tokens (cached
     // included); split it by the reported prefix-cache hits.
-    let total = body.prompt_eval_count.unwrap_or(0);
-    let usage = match body.prompt_eval_cached_count {
+    let metadata = body.usage_and_stop;
+    let total = metadata.prompt_eval_count.unwrap_or(0);
+    let usage = match metadata.prompt_eval_cached_count {
         // Consistent report: input is the uncached remainder, cache_read is
         // the reported prefix-cache hits.
         Some(c) if c <= total => Usage {
             input_tokens: total - c,
-            output_tokens: body.eval_count.unwrap_or(0),
+            output_tokens: metadata.eval_count.unwrap_or(0),
             cache_read_tokens: Some(c),
             cache_write_tokens: None,
             reasoning_tokens: None,
@@ -1325,7 +1486,7 @@ fn map_response(body: ResponseBody) -> AssistantTurn {
             eprintln!("{}", ollama_usage_inconsistency_warning(total, c));
             Usage {
                 input_tokens: 0,
-                output_tokens: body.eval_count.unwrap_or(0),
+                output_tokens: metadata.eval_count.unwrap_or(0),
                 cache_read_tokens: Some(c),
                 cache_write_tokens: None,
                 reasoning_tokens: None,
@@ -1336,7 +1497,7 @@ fn map_response(body: ResponseBody) -> AssistantTurn {
         // ≠ zero). Byte-for-byte today's behaviour.
         None => Usage {
             input_tokens: total,
-            output_tokens: body.eval_count.unwrap_or(0),
+            output_tokens: metadata.eval_count.unwrap_or(0),
             cache_read_tokens: None,
             cache_write_tokens: None,
             reasoning_tokens: None,
@@ -1345,7 +1506,7 @@ fn map_response(body: ResponseBody) -> AssistantTurn {
 
     AssistantTurn {
         content: blocks,
-        stop_reason: map_stop_reason(has_tool_calls, body.done_reason.as_deref()),
+        stop_reason: map_stop_reason(has_tool_calls, metadata.done_reason.as_deref()),
         usage,
         // Ollama prefix caching carries no diagnostics wire shape — locked:
         // never parsed here.
@@ -1483,15 +1644,22 @@ fn map_error_status(status: StatusCode, body_text: &str) -> BackendError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::{
         KeepAlive, MAX_DERIVED_OUTPUT_CAP, MIN_OUTPUT_CAP, OUTPUT_TOKEN_MARGIN, OllamaBackend,
         ThinkLevel, build_request_body, classify_transport_error, derive_max_tokens,
-        extract_error_message, map_stop_reason, ollama_usage_inconsistency_warning,
+        extract_error_message, map_error_status, map_response, map_stop_reason,
+        ollama_usage_inconsistency_warning,
     };
     use crate::model::{
-        BackendError, ContentBlock, DEFAULT_MAX_TOKENS, MaxTokensSource, Message, ModelBackend,
-        OutputCapResolution, SamplingParams, StopReason, TerminalKind, ToolCallRequest,
-        TransientKind, TurnRequest, UserBlock,
+        BackendError, CancelSignal, ContentBlock, DEFAULT_MAX_TOKENS, Effort, MaxTokensSource,
+        Message, ModelBackend, OutputCapResolution, SamplingParams, StopReason, StreamDelta,
+        TerminalKind, ToolCallRequest, TransientKind, TurnRequest, UserBlock,
     };
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
@@ -1712,6 +1880,616 @@ mod tests {
             tools,
             params,
         }
+    }
+
+    const EMPTY_DONE: &str = "{\"message\":{},\"done\":true}\n";
+    const STREAM_HEADERS: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+    const TEST_BOUND: Duration = Duration::from_secs(5);
+
+    // A raw server can hold headers, body or EOF independently of the client.
+    async fn loopback<F, Fut>(serve: F) -> (OllamaBackend, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = OllamaBackend::new("m", format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(socket);
+            let mut line = String::new();
+            request.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /api/chat HTTP/1.1\r\n");
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            assert!(len > 0);
+            request.read_exact(&mut vec![0; len]).await.unwrap();
+            serve(request.into_inner()).await;
+            let extra_request = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(listener.poll_accept(cx).is_ready())
+            })
+            .await;
+            assert!(!extra_request, "expected one request");
+        });
+        (backend, server)
+    }
+
+    #[tokio::test]
+    async fn stream_request_differs_from_turn_only_in_stream_flag() {
+        let server = MockServer::start().await;
+        mount_success(&server, EMPTY_DONE).await;
+        let messages = user_hi();
+        let settings = params();
+        let req = TurnRequest {
+            system: Some("system instruction"),
+            ..simple_req(&messages, &[], &settings)
+        };
+        for key in [None, Some("fixture-key")] {
+            let mut backend = OllamaBackend::new("m", format!("{}///", server.uri()))
+                .with_num_ctx(8192)
+                .with_think(ThinkLevel::On)
+                .with_keep_alive(KeepAlive::Seconds(60));
+            if let Some(key) = key {
+                backend = backend.with_api_key(key.to_string());
+            }
+            backend.turn(&req).await.unwrap();
+            backend.turn_stream(&req, &|_| {}, None).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for (pair, auth) in requests
+            .chunks_exact(2)
+            .zip([None, Some("Bearer fixture-key")])
+        {
+            for request in pair {
+                assert_eq!(request.method.as_str(), "POST");
+                assert_eq!(request.url.path(), "/api/chat");
+                assert_eq!(
+                    request
+                        .headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok()),
+                    auth
+                );
+            }
+            let mut buffered: Value = serde_json::from_slice(&pair[0].body).unwrap();
+            let streamed: Value = serde_json::from_slice(&pair[1].body).unwrap();
+            assert_eq!(buffered["stream"], false);
+            assert_eq!(streamed["stream"], true);
+            buffered["stream"] = json!(true);
+            assert_eq!(buffered, streamed);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_checks_preflight_and_pre_cancellation_before_sending() {
+        let server = MockServer::start().await;
+        let backend = OllamaBackend::new("m", server.uri()).with_num_ctx(1);
+        let settings = params();
+        let unresolved = [Message::User {
+            content: vec![UserBlock::ToolResult {
+                call_id: "missing".into(),
+                content: "result".into(),
+                is_error: false,
+                images: Vec::new(),
+                documents: Vec::new(),
+            }],
+        }];
+        let no_delta = |_| panic!("unexpected delta");
+        let error = backend
+            .turn_stream(&simple_req(&unresolved, &[], &settings), &no_delta, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Protocol { .. }));
+
+        let messages = [Message::User {
+            content: vec![UserBlock::Text("four".into())],
+        }];
+        let req = simple_req(&messages, &[], &settings);
+        let error = backend
+            .turn_stream(&req, &no_delta, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BackendError::ContextLengthExceeded));
+
+        let signal = CancelSignal::new();
+        signal.cancel();
+        let unpinned = OllamaBackend::new("m", server.uri());
+        let error = unpinned
+            .turn_stream(&req, &no_delta, Some(&signal))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Cancelled { partial: None }));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn per_call_effort_overrides_think_on_both_paths_without_mutating_the_default() {
+        let server = MockServer::start().await;
+        mount_success(&server, EMPTY_DONE).await;
+        let messages = user_hi();
+        let mut expected = Vec::new();
+        for configured in [Some(ThinkLevel::Off), Some(ThinkLevel::High), None] {
+            let mut backend = OllamaBackend::new("m", server.uri());
+            if let Some(level) = configured {
+                backend = backend.with_think(level);
+            }
+            let default = configured.map(|level| serde_json::to_value(level).unwrap());
+            for (effort, think) in [
+                (None, default.clone()),
+                (Some(Effort::Low), Some(json!("low"))),
+                (Some(Effort::Medium), Some(json!("medium"))),
+                (Some(Effort::High), Some(json!("high"))),
+                (Some(Effort::Max), Some(json!("max"))),
+                (None, default),
+            ] {
+                let settings = SamplingParams { effort, ..params() };
+                let req = simple_req(&messages, &[], &settings);
+                backend.turn(&req).await.unwrap();
+                backend.turn_stream(&req, &|_| {}, None).await.unwrap();
+                expected.extend([think.clone(), think]);
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), expected.len());
+        for (request, think) in requests.iter().zip(expected) {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body.get("think"), think.as_ref());
+            assert!(body["options"].get("think").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_frames_are_independent_of_http_chunk_boundaries() {
+        let ndjson = concat!(
+            "\r\n",
+            "{\"done\":false,\"message\":{\"thinking\":\"ré\",\"content\":\"雪\"}}\r\n",
+            " \t\n",
+            "{\"done\":true,\"message\":{\"thinking\":\"fléchir\",\"content\":\"!\"}}",
+        );
+        let mut results = Vec::new();
+        for fragment_size in [ndjson.len(), 1] {
+            let (backend, server) = loopback(move |mut socket| async move {
+                let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                for fragment in ndjson.as_bytes().chunks(fragment_size) {
+                    wire.extend_from_slice(format!("{:x}\r\n", fragment.len()).as_bytes());
+                    wire.extend_from_slice(fragment);
+                    wire.extend_from_slice(b"\r\n");
+                }
+                wire.extend_from_slice(b"0\r\n\r\n");
+                socket.write_all(&wire).await.unwrap();
+            })
+            .await;
+            let deltas = Mutex::new(Vec::new());
+            let turn = backend
+                .turn_stream(
+                    &simple_req(&user_hi(), &[], &params()),
+                    &|delta| deltas.lock().unwrap().push(delta),
+                    None,
+                )
+                .await
+                .unwrap();
+            server.await.unwrap();
+            let deltas = deltas.into_inner().unwrap();
+            assert_eq!(
+                deltas,
+                [
+                    StreamDelta::Reasoning("ré".into()),
+                    StreamDelta::Text("雪".into()),
+                    StreamDelta::Reasoning("fléchir".into()),
+                    StreamDelta::Text("!".into()),
+                ]
+            );
+            results.push((turn, deltas));
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(
+            results[0].0.content,
+            [
+                ContentBlock::Reasoning {
+                    text: "réfléchir".into(),
+                    opaque: None
+                },
+                ContentBlock::Text("雪!".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_emits_before_done_and_completes_before_eof() {
+        let (sent, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (release_done, wait_done) = tokio::sync::oneshot::channel();
+        let (release_eof, wait_eof) = tokio::sync::oneshot::channel();
+        let (backend, server) = loopback(|mut socket| async move {
+            socket.write_all(STREAM_HEADERS.as_bytes()).await.unwrap();
+            socket.write_all(concat!(
+                "{\"message\":{\"thinking\":\"r1\",\"content\":\"\"}}\n",
+                "{\"message\":{\"thinking\":\"\",\"content\":\"t1\"}}\n",
+                "{\"message\":{\"thinking\":\"r2\",\"content\":\"t2\",\"tool_calls\":[{\"function\":{\"name\":\"tool\"}}]}}\n",
+            ).as_bytes()).await.unwrap();
+            wait_done.await.unwrap();
+            socket.write_all(b"{\"done\":true,\"eval_count\":7}\n").await.unwrap();
+            wait_eof.await.unwrap();
+        }).await;
+        let turn = tokio::spawn(async move {
+            backend
+                .turn_stream(
+                    &simple_req(&user_hi(), &[], &params()),
+                    &|delta| sent.send(delta).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap()
+        });
+        for expected in [
+            StreamDelta::Reasoning("r1".into()),
+            StreamDelta::Text("t1".into()),
+            StreamDelta::Reasoning("r2".into()),
+            StreamDelta::Text("t2".into()),
+        ] {
+            assert_eq!(
+                tokio::time::timeout(TEST_BOUND, deltas.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(deltas.try_recv().is_err());
+        release_done.send(()).unwrap();
+        let turn = tokio::time::timeout(TEST_BOUND, turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deltas.recv().await, None);
+        assert_eq!(turn.stop_reason, StopReason::ToolUse);
+        assert_eq!(turn.usage.output_tokens, 7);
+        release_eof.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_completion_matches_buffered_response_with_done_frame_usage() {
+        for (cached, tools_present, input) in [
+            (None, false, 10),
+            (Some(0_u32), true, 10),
+            (Some(4), true, 6),
+            (Some(12), true, 0),
+        ] {
+            let calls = [
+                json!({"function":{"index":0,"name":"same","arguments":{"x":[1,true]}}}),
+                json!({"function":{"index":0,"name":"same","arguments":{"y":"two"}}}),
+            ];
+            let mut first = json!({"message":{"thinking":"why","content":"one"},
+                "prompt_eval_count":91,"prompt_eval_cached_count":90,"eval_count":99});
+            let mut done = json!({"message":{"thinking":"!","content":" two"},
+                "done":true,"done_reason":"length","prompt_eval_count":10,"eval_count":5});
+            let mut combined = done.clone();
+            combined["message"] = json!({"thinking":"why!","content":"one two"});
+            if tools_present {
+                first["message"]["tool_calls"] = json!([calls[0]]);
+                done["message"]["tool_calls"] = json!([calls[1]]);
+                combined["message"]["tool_calls"] = json!(calls);
+            }
+            if let Some(count) = cached {
+                done["prompt_eval_cached_count"] = json!(count);
+                combined["prompt_eval_cached_count"] = json!(count);
+            }
+            let server = MockServer::start().await;
+            mount_success(&server, &format!("{first}\n{done}\n")).await;
+            let backend = OllamaBackend::new("m", server.uri());
+            let turn = backend
+                .turn_stream(&simple_req(&user_hi(), &[], &params()), &|_| {}, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                turn,
+                map_response(serde_json::from_value(combined).unwrap())
+            );
+            assert_eq!(turn.usage.input_tokens, input);
+            assert_eq!(turn.usage.output_tokens, 5);
+            assert_eq!(turn.usage.cache_read_tokens, cached);
+            if tools_present {
+                assert_eq!(turn.stop_reason, StopReason::ToolUse);
+                for (block, (id, input)) in turn.content[2..].iter().zip([
+                    ("ollama-call-0", json!({"x":[1,true]})),
+                    ("ollama-call-1", json!({"y":"two"})),
+                ]) {
+                    assert_eq!(
+                        block,
+                        &ContentBlock::ToolCall(ToolCallRequest {
+                            id: id.into(),
+                            name: "same".into(),
+                            input,
+                        })
+                    );
+                }
+                assert_eq!(turn.content.len(), 4);
+            } else {
+                assert_eq!(turn.stop_reason, StopReason::MaxTokens);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_valid_deltas_do_not_hide_protocol_failures() {
+        for (tail, diagnostic) in [
+            ("{\n", "record not parseable"),
+            ("{\"error\":\"in-band failure\"}\n", "in-band failure"),
+            ("", "ended before done"),
+        ] {
+            let server = MockServer::start().await;
+            mount_success(
+                &server,
+                &format!("{{\"message\":{{\"content\":\"visible\"}}}}\n{tail}"),
+            )
+            .await;
+            let backend = OllamaBackend::new("m", server.uri());
+            let deltas = Mutex::new(Vec::new());
+            let error = backend
+                .turn_stream(
+                    &simple_req(&user_hi(), &[], &params()),
+                    &|delta| deltas.lock().unwrap().push(delta),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Protocol { message, .. } if message.contains(diagnostic))
+            );
+            assert_eq!(
+                deltas.into_inner().unwrap(),
+                [StreamDelta::Text("visible".into())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_http_errors_use_shared_classification_without_deltas() {
+        let body = "{\"error\":\"fixture failure\"}";
+        for status in [401, 429, 500] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let backend = OllamaBackend::new("m", server.uri());
+            let error = backend
+                .turn_stream(
+                    &simple_req(&user_hi(), &[], &params()),
+                    &|_| panic!("HTTP error emitted a delta"),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let expected = map_error_status(reqwest::StatusCode::from_u16(status).unwrap(), body);
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+            assert_eq!(error.is_retryable(), status != 401);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_read_timeout_resets_on_body_progress() {
+        let (backend, server) = loopback(|mut socket| async move {
+            socket.write_all(STREAM_HEADERS.as_bytes()).await.unwrap();
+            for _ in 0..5 {
+                socket
+                    .write_all(b"{\"message\":{\"content\":\"a\"}}\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+            socket.write_all(EMPTY_DONE.as_bytes()).await.unwrap();
+        })
+        .await;
+        let backend = backend.with_read_timeout(Duration::from_millis(500));
+        let turn = tokio::time::timeout(
+            TEST_BOUND,
+            backend.turn_stream(&simple_req(&user_hi(), &[], &params()), &|_| {}, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn.content, [ContentBlock::Text("aaaaa".into())]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_stalled_body_times_out_before_the_server_closes() {
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (backend, server) = loopback(|mut socket| async move {
+            socket.write_all(STREAM_HEADERS.as_bytes()).await.unwrap();
+            socket
+                .write_all(b"{\"message\":{\"content\":\"a\"}}\n")
+                .await
+                .unwrap();
+            held.await.unwrap();
+        })
+        .await;
+        let backend = backend.with_read_timeout(Duration::from_millis(250));
+        let deltas = Mutex::new(Vec::new());
+        let result = tokio::time::timeout(
+            TEST_BOUND,
+            backend.turn_stream(
+                &simple_req(&user_hi(), &[], &params()),
+                &|delta| deltas.lock().unwrap().push(delta),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(BackendError::Transient {
+                kind: TransientKind::Timeout,
+                retry_after: None,
+            })
+        ));
+        assert_eq!(
+            deltas.into_inner().unwrap(),
+            [StreamDelta::Text("a".into())]
+        );
+        release.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_cancels_while_waiting_for_headers_or_a_stalled_chunk() {
+        for headers_sent in [false, true] {
+            let (release, held) = tokio::sync::oneshot::channel();
+            let (accepted, connected) = tokio::sync::oneshot::channel();
+            let (sent, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+            let (backend, server) = loopback(move |mut socket| async move {
+                if headers_sent {
+                    socket.write_all(STREAM_HEADERS.as_bytes()).await.unwrap();
+                    socket
+                        .write_all(
+                            concat!(
+                                "{\"message\":{\"thinking\":\"reason\",\"content\":\"text\",",
+                                "\"tool_calls\":[{\"function\":{\"name\":\"tool\"}}]}}\n",
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                accepted.send(()).unwrap();
+                held.await.unwrap();
+                let mut byte = [0_u8];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            })
+            .await;
+            let signal = CancelSignal::new();
+            let cancel = signal.clone();
+            let turn = tokio::spawn(async move {
+                backend
+                    .turn_stream(
+                        &simple_req(&user_hi(), &[], &params()),
+                        &|delta| sent.send(delta).unwrap(),
+                        Some(&cancel),
+                    )
+                    .await
+                    .unwrap_err()
+            });
+            tokio::time::timeout(TEST_BOUND, connected)
+                .await
+                .unwrap()
+                .unwrap();
+            if headers_sent {
+                for expected in [
+                    StreamDelta::Reasoning("reason".into()),
+                    StreamDelta::Text("text".into()),
+                ] {
+                    assert_eq!(
+                        tokio::time::timeout(TEST_BOUND, deltas.recv())
+                            .await
+                            .unwrap(),
+                        Some(expected)
+                    );
+                }
+            }
+            signal.cancel();
+            let error = tokio::time::timeout(TEST_BOUND, turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!error.is_retryable());
+            assert_eq!(deltas.recv().await, None);
+            let BackendError::Cancelled { partial } = error else {
+                panic!("{error:?}")
+            };
+            if headers_sent {
+                let turn = partial.unwrap();
+                assert_eq!(
+                    turn.content,
+                    [
+                        ContentBlock::Reasoning {
+                            text: "reason".into(),
+                            opaque: None
+                        },
+                        ContentBlock::Text("text".into()),
+                    ]
+                );
+                assert_eq!(turn.usage.input_tokens, 0);
+                assert_eq!(turn.usage.output_tokens, 0);
+                assert_eq!(turn.usage.cache_read_tokens, None);
+            } else {
+                assert!(partial.is_none());
+            }
+            release.send(()).unwrap();
+            tokio::time::timeout(TEST_BOUND, server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_callback_cancellation_keeps_only_emitted_content() {
+        let server = MockServer::start().await;
+        mount_success(
+            &server,
+            concat!(
+                "{\"message\":{\"content\":\"earlier\"}}\n",
+                "{\"message\":{\"thinking\":\"cancel now\",\"content\":\"skip\"}}\n",
+                "{\"done\":true,\"eval_count\":9,\"message\":{\"content\":\"also skip\"}}\n",
+            ),
+        )
+        .await;
+        let backend = OllamaBackend::new("m", server.uri());
+        let deltas = Mutex::new(Vec::new());
+        let signal = CancelSignal::new();
+        let error = backend
+            .turn_stream(
+                &simple_req(&user_hi(), &[], &params()),
+                &|delta| {
+                    let cancel = matches!(delta, StreamDelta::Reasoning(_));
+                    deltas.lock().unwrap().push(delta);
+                    if cancel {
+                        signal.cancel();
+                    }
+                },
+                Some(&signal),
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable());
+        let BackendError::Cancelled {
+            partial: Some(partial),
+        } = error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            partial.content,
+            [
+                ContentBlock::Reasoning {
+                    text: "cancel now".into(),
+                    opaque: None
+                },
+                ContentBlock::Text("earlier".into()),
+            ]
+        );
+        assert_eq!(partial.usage.output_tokens, 0);
+        assert_eq!(
+            deltas.into_inner().unwrap(),
+            [
+                StreamDelta::Text("earlier".into()),
+                StreamDelta::Reasoning("cancel now".into()),
+            ]
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     // ---- (a) happy path: thinking + content + two tool calls --------------
