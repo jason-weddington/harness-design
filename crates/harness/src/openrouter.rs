@@ -1,14 +1,15 @@
-//! Non-streaming `OpenRouter` chat-completions backend, configured entirely by callers.
-use std::time::Duration;
+//! Buffered and SSE streaming `OpenRouter` chat-completions backend, configured entirely by callers.
+use std::{collections::BTreeMap, time::Duration};
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::model::{
-    self, AssistantTurn, BackendError, ContentBlock, Message, ModelBackend, StopReason,
-    TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage, UserBlock,
+    self, AssistantTurn, BackendError, CancelSignal, ContentBlock, Effort, Message, ModelBackend,
+    StopReason, StreamDelta, TerminalKind, ToolCallRequest, TransientKind, TurnRequest, Usage,
+    UserBlock,
 };
 use crate::ollama::ThinkLevel;
 
@@ -27,6 +28,7 @@ pub struct OpenRouterBackend {
     api_key: Option<String>,
     vision: bool,
     think: Option<ThinkLevel>,
+    effort: Option<Effort>,
     context_window: Option<u32>,
     referer: String,
     title: String,
@@ -58,6 +60,7 @@ impl OpenRouterBackend {
             api_key: None,
             vision: false,
             think: None,
+            effort: None,
             context_window: None,
             referer: OPENROUTER_REFERER.into(),
             title: OPENROUTER_TITLE.into(),
@@ -82,6 +85,13 @@ impl OpenRouterBackend {
         self.think = Some(think);
         self
     }
+    /// Set default reasoning effort. A request's effort takes precedence.
+    #[must_use]
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.effort = Some(effort);
+        self
+    }
+
     /// Declare the model's context window without probing the provider.
     #[must_use]
     pub fn with_context_window(mut self, window: u32) -> Self {
@@ -107,8 +117,12 @@ impl OpenRouterBackend {
             .expect("fixed client configuration");
         self
     }
-    async fn send(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
-        let body = build_request_body(&self.model, self.think, self.vision, req);
+    async fn request(&self, req: &TurnRequest<'_>, stream: bool) -> Result<Response, BackendError> {
+        let mut body = build_request_body(&self.model, self.think, self.vision, req);
+        body.stream = stream;
+        if let Some(effort) = req.params.effort.or(self.effort) {
+            body.reasoning = Some(json!({"effort":effort.as_str()}));
+        }
         let mut request = self
             .client
             .post(format!(
@@ -125,45 +139,58 @@ impl OpenRouterBackend {
             .send()
             .await
             .map_err(|e| classify_transport_error(&e))?;
-        let status = response.status().as_u16();
-        let retry = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        if response.status().as_u16() != 200 {
+            let status = response.status().as_u16();
+            let retry = retry_after(&response).map(str::to_owned);
+            let text = response
+                .text()
+                .await
+                .map_err(|e| classify_transport_error(&e))?;
+            return Err(classify_error(status, &text, retry.as_deref()));
+        }
+        Ok(response)
+    }
+
+    async fn send(&self, req: &TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+        let response = self.request(req, false).await?;
+        let retry = retry_after(&response).map(str::to_owned);
         let text = response
             .text()
             .await
             .map_err(|e| classify_transport_error(&e))?;
-        if status != 200 {
-            return Err(classify_error(status, &text, retry.as_deref()));
-        }
-        let value: Value =
-            serde_json::from_str(&text).map_err(|_| protocol("invalid JSON", &text))?;
-        if let Some(error) = value.get("error") {
-            if !error.is_object() {
-                return Err(BackendError::Terminal {
-                    kind: TerminalKind::Other,
-                    message: error.to_string(),
-                });
-            }
-            let code = &error["code"];
-            let status = code
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .or_else(|| {
-                    code.as_str().and_then(|s| {
-                        if s == "context_length_exceeded" {
-                            Some(400)
-                        } else {
-                            s.parse().ok()
-                        }
-                    })
-                })
-                .unwrap_or(0);
-            return Err(classify_error(status, &text, retry.as_deref()));
-        }
+        let value = parse_response(&text, retry.as_deref())?;
         parse_turn(&value, &text)
+    }
+
+    async fn stream(
+        &self,
+        req: &TurnRequest<'_>,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+        turn: &mut StreamTurn,
+    ) -> Result<AssistantTurn, BackendError> {
+        let mut response = self.request(req, true).await?;
+        let retry = retry_after(&response).map(str::to_owned);
+        let mut sse = SseFrame::default();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| classify_transport_error(&e))?
+        {
+            for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(turn.cancelled());
+                }
+                if let Some(data) = sse.push(line)? {
+                    if data == "[DONE]" {
+                        return std::mem::take(turn).finish();
+                    }
+                    let event = parse_response(&data, retry.as_deref())?;
+                    turn.push(&event, &data, on_delta, cancel)?;
+                }
+            }
+        }
+        Err(protocol("stream ended before [DONE]", ""))
     }
 }
 
@@ -177,6 +204,25 @@ impl ModelBackend for OpenRouterBackend {
             .await
             .map_err(|error| redact_error(error, self.api_key.as_deref()))
     }
+    async fn turn_stream(
+        &self,
+        req: &TurnRequest<'_>,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AssistantTurn, BackendError> {
+        let mut turn = StreamTurn::default();
+        let result = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(turn.cancelled()),
+                result = self.stream(req, on_delta, Some(cancel), &mut turn) => result,
+            }
+        } else {
+            self.stream(req, on_delta, None, &mut turn).await
+        };
+        result.map_err(|error| redact_error(error, self.api_key.as_deref()))
+    }
+
     fn context_limit(&self) -> Option<u32> {
         self.context_window
     }
@@ -316,6 +362,228 @@ fn build_request_body<'a>(
     }
 }
 
+fn retry_after(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+}
+
+fn parse_response(raw: &str, retry: Option<&str>) -> Result<Value, BackendError> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| protocol("invalid JSON", raw))?;
+    if let Some(error) = value.get("error") {
+        if !error.is_object() {
+            return Err(BackendError::Terminal {
+                kind: TerminalKind::Other,
+                message: error.to_string(),
+            });
+        }
+        let code = &error["code"];
+        let status = code
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| match code.as_str() {
+                Some("context_length_exceeded") => Some(400),
+                other => other.and_then(|s| s.parse().ok()),
+            })
+            .unwrap_or(0);
+        return Err(classify_error(status, raw, retry));
+    }
+    Ok(value)
+}
+
+/// HTTP chunks may split anywhere, including inside CRLF or a UTF-8 codepoint.
+#[derive(Default)]
+struct SseFrame {
+    line: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl SseFrame {
+    fn push(&mut self, part: &[u8]) -> Result<Option<String>, BackendError> {
+        self.line.extend_from_slice(part);
+        if let Some(line) = self.line.strip_suffix(b"\n") {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() && !self.data.is_empty() {
+                self.line.clear();
+                self.data.pop(); // SSE joins data lines with LF and removes the last LF.
+                let data = String::from_utf8(std::mem::take(&mut self.data)).map_err(|e| {
+                    protocol(
+                        "invalid SSE encoding",
+                        &String::from_utf8_lossy(e.as_bytes()),
+                    )
+                })?;
+                return Ok(Some(data));
+            }
+            if let Some(data) = line
+                .strip_prefix(b"data:")
+                .or_else(|| (line == b"data").then_some(&[][..]))
+            {
+                self.data
+                    .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                self.data.push(b'\n');
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct StreamTurn {
+    text: String,
+    reasoning: String,
+    emitted_reasoning: String,
+    details: Vec<Value>,
+    calls: BTreeMap<u64, StreamCall>,
+    finish_reason: Value,
+    usage: Value,
+}
+
+#[derive(Default)]
+struct StreamCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl StreamTurn {
+    fn push(
+        &mut self,
+        event: &Value,
+        raw: &str,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<(), BackendError> {
+        let choice = &event["choices"][0];
+        let delta = &choice["delta"];
+        let mut detail_text = String::new();
+        if let Some(details) = delta["reasoning_details"].as_array() {
+            detail_text = reasoning_text(details);
+            self.details.extend(details.iter().cloned());
+        }
+        let reasoning = delta["reasoning"].as_str().unwrap_or_default();
+        self.reasoning.push_str(reasoning);
+        let fragment = if detail_text.is_empty() {
+            reasoning
+        } else {
+            &detail_text
+        };
+        if !fragment.is_empty() {
+            self.emitted_reasoning.push_str(fragment);
+            on_delta(StreamDelta::Reasoning(fragment.into()));
+        }
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(self.cancelled());
+        }
+        match &delta["content"] {
+            Value::Null => {}
+            Value::String(text) => {
+                if !text.is_empty() {
+                    self.text.push_str(text);
+                    on_delta(StreamDelta::Text(text.clone()));
+                }
+            }
+            _ => return Err(protocol("invalid response content", raw)),
+        }
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(self.cancelled());
+        }
+        match &delta["tool_calls"] {
+            Value::Array(calls) => {
+                for call in calls {
+                    let index = call["index"]
+                        .as_u64()
+                        .ok_or_else(|| protocol("missing tool call index", raw))?;
+                    let entry = self.calls.entry(index).or_default();
+                    entry.id.push_str(call["id"].as_str().unwrap_or_default());
+                    entry
+                        .name
+                        .push_str(call["function"]["name"].as_str().unwrap_or_default());
+                    entry
+                        .arguments
+                        .push_str(call["function"]["arguments"].as_str().unwrap_or_default());
+                }
+            }
+            Value::Null => {}
+            _ => return Err(protocol("invalid tool calls", raw)),
+        }
+        if !choice["finish_reason"].is_null() {
+            self.finish_reason = choice["finish_reason"].clone();
+        }
+        if !event["usage"].is_null() {
+            self.usage = event["usage"].clone();
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<AssistantTurn, BackendError> {
+        let calls = self
+            .calls
+            .into_values()
+            .map(|call| {
+                let mut value = json!({"function":{"arguments":call.arguments}});
+                if !call.id.is_empty() {
+                    value["id"] = call.id.into();
+                }
+                if !call.name.is_empty() {
+                    value["function"]["name"] = call.name.into();
+                }
+                value
+            })
+            .collect::<Vec<_>>();
+        let value = json!({
+            "choices": [{
+                "finish_reason": self.finish_reason,
+                "message": {
+                    "content": self.text,
+                    "reasoning": self.reasoning,
+                    "reasoning_details": self.details,
+                    "tool_calls": calls,
+                }
+            }],
+            "usage": self.usage,
+        });
+        parse_turn(&value, &value.to_string())
+    }
+
+    fn cancelled(&self) -> BackendError {
+        let mut content = Vec::new();
+        if !self.emitted_reasoning.is_empty() {
+            content.push(ContentBlock::Reasoning {
+                text: self.emitted_reasoning.clone(),
+                opaque: None,
+            });
+        }
+        if !self.text.is_empty() {
+            content.push(ContentBlock::Text(self.text.clone()));
+        }
+        BackendError::Cancelled {
+            partial: (!content.is_empty()).then(|| {
+                Box::new(AssistantTurn {
+                    content,
+                    stop_reason: StopReason::Other(String::new()),
+                    usage: map_usage(&Value::Null),
+                    cache_miss_reason: None,
+                    cache_diagnostics: None,
+                    cost_usd: None,
+                })
+            }),
+        }
+    }
+}
+
+fn reasoning_text(details: &[Value]) -> String {
+    details
+        .iter()
+        .filter_map(|item| match item["type"].as_str() {
+            Some("reasoning.text") => item["text"].as_str(),
+            Some("reasoning.summary") => item["summary"].as_str(),
+            _ => None,
+        })
+        .collect()
+}
+
 fn protocol(message: &str, raw: &str) -> BackendError {
     BackendError::Protocol {
         message: message.into(),
@@ -333,14 +601,7 @@ fn parse_turn(value: &Value, raw: &str) -> Result<AssistantTurn, BackendError> {
         .as_array()
         .filter(|a| !a.is_empty())
     {
-        let text = details
-            .iter()
-            .filter_map(|item| match item["type"].as_str() {
-                Some("reasoning.text") => item["text"].as_str(),
-                Some("reasoning.summary") => item["summary"].as_str(),
-                _ => None,
-            })
-            .collect::<String>();
+        let text = reasoning_text(details);
         content.push(ContentBlock::Reasoning {
             text,
             opaque: Some(Value::Array(details.clone()).to_string()),
@@ -1227,5 +1488,576 @@ mod document_tests {
             assert!(!raw.contains("cGRmLXNlbnRpbmVs"));
             assert!(!raw.contains("image_url"));
         }
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::model::SamplingParams;
+    use std::{fmt::Write as _, sync::Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        time::timeout,
+    };
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+
+    const DONE: &str = "data: [DONE]\n\n";
+    const HEADERS: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    fn params() -> SamplingParams {
+        SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: Vec::new(),
+            effort: None,
+        }
+    }
+
+    fn request(params: &SamplingParams) -> TurnRequest<'_> {
+        TurnRequest {
+            system: Some("system"),
+            messages: &[],
+            tools: &[],
+            params,
+        }
+    }
+
+    fn event(delta: &Value, finish: &Value) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":delta,"finish_reason":finish}]})
+        )
+    }
+
+    async fn stream(
+        backend: &OpenRouterBackend,
+        on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AssistantTurn, BackendError> {
+        timeout(
+            DEADLINE,
+            backend.turn_stream(&request(&params()), on_delta, cancel),
+        )
+        .await
+        .expect("stream must resolve within the test deadline")
+    }
+
+    async fn mock_stream(body: String) -> (MockServer, OpenRouterBackend) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = OpenRouterBackend::new("m", server.uri());
+        (server, backend)
+    }
+
+    async fn listener() -> (TcpListener, OpenRouterBackend) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            OpenRouterBackend::new("m", format!("http://{}", listener.local_addr().unwrap()));
+        (listener, backend)
+    }
+
+    async fn accept(listener: &TcpListener) -> TcpStream {
+        let (mut socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+        let mut request = Vec::new();
+        timeout(DEADLINE, async {
+            loop {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    assert!(request.starts_with(b"POST /chat/completions HTTP/1.1\r\n"));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        socket
+    }
+
+    async fn chunk(socket: &mut TcpStream, bytes: &[u8]) {
+        socket
+            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+            .await
+            .unwrap();
+        socket.write_all(bytes).await.unwrap();
+        socket.write_all(b"\r\n").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_parity_and_reasoning_precedence() {
+        let server = MockServer::start().await;
+        let messages = [Message::User {
+            content: vec![UserBlock::Text("hello".into())],
+        }];
+        let tools =
+            [json!({"name":"echo", "description":"Repeat", "input_schema":{"type":"object"}})];
+        for (effort, default, think, reasoning) in [
+            (
+                Some(Effort::Low),
+                Some(Effort::High),
+                Some(ThinkLevel::Max),
+                json!({"effort":"low"}),
+            ),
+            (Some(Effort::Medium), None, None, json!({"effort":"medium"})),
+            (Some(Effort::High), None, None, json!({"effort":"high"})),
+            (Some(Effort::Max), None, None, json!({"effort":"max"})),
+            (
+                None,
+                Some(Effort::Max),
+                Some(ThinkLevel::Max),
+                json!({"effort":"max"}),
+            ),
+            (None, None, Some(ThinkLevel::Max), json!({"effort":"xhigh"})),
+            (None, None, Some(ThinkLevel::On), json!({"enabled":true})),
+            (None, None, None, Value::Null),
+        ] {
+            let params = SamplingParams {
+                effort,
+                max_tokens: 123,
+                temperature: Some(0.7),
+                stop_sequences: vec!["ignored".into()],
+            };
+            let req = TurnRequest {
+                messages: &messages,
+                tools: &tools,
+                ..request(&params)
+            };
+            let mut backend = OpenRouterBackend::new("m", server.uri());
+            if let Some(default) = default {
+                backend = backend.with_effort(default);
+            }
+            if let Some(think) = think {
+                backend = backend.with_think(think);
+            }
+            let mut expected = json!({
+                "model":"m",
+                "messages":[{"role":"system","content":"system"}, {"role":"user","content":"hello"}],
+                "tools":[{"type":"function","function":{
+                    "name":"echo","description":"Repeat","parameters":{"type":"object"}
+                }}],
+                "stream":false, "max_tokens":123, "temperature":0.7, "usage":{"include":true},
+            });
+            if !reasoning.is_null() {
+                expected["reasoning"] = reasoning;
+            }
+            for streaming in [false, true] {
+                expected["stream"] = json!(streaming);
+                let response = if streaming {
+                    ResponseTemplate::new(200).set_body_raw(
+                        event(&json!({"content":"hello"}), &json!("stop")) + DONE,
+                        "text/event-stream",
+                    )
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]
+                    }))
+                };
+                let _guard = Mock::given(method("POST"))
+                    .and(path("/chat/completions"))
+                    .and(body_json(&expected))
+                    .respond_with(response)
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                let turn = if streaming {
+                    backend.turn_stream(&req, &|_| {}, None).await.unwrap()
+                } else {
+                    backend.turn(&req).await.unwrap()
+                };
+                assert_eq!(turn.text(), "hello");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_decode_across_http_chunks_and_done_ignores_buffered_events() {
+        let body = concat!(
+            ": OPENROUTER PROCESSING\r\n\r\n",
+            "event: message\n",
+            "data: {\"choices\":[{\"delta\":\r\n",
+            "data: {\"reasoning\":\"think\",\"content\":\"café\"}}]}\n\n",
+            "data: [DONE]\r\n\r\n",
+            "data: ignored invalid JSON\n\n",
+        );
+        let accent = body.find('é').unwrap();
+        for split in [false, true] {
+            let (listener, backend) = listener().await;
+            let seen = Mutex::new(Vec::new());
+            let record = |delta| seen.lock().unwrap().push(delta);
+            let draw = stream(&backend, &record, None);
+            let serve = async {
+                let mut socket = accept(&listener).await;
+                socket.write_all(HEADERS).await.unwrap();
+                if split {
+                    let first_cr = body.find('\r').unwrap();
+                    chunk(&mut socket, &body.as_bytes()[..=first_cr]).await;
+                    chunk(&mut socket, &body.as_bytes()[first_cr + 1..=accent]).await;
+                    chunk(&mut socket, &body.as_bytes()[accent + 1..]).await;
+                } else {
+                    chunk(&mut socket, body.as_bytes()).await;
+                }
+                socket // Keep the connection open across the join.
+            };
+            let (result, _open_socket) = tokio::join!(draw, serve);
+            assert_eq!(result.unwrap().text(), "café");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    StreamDelta::Reasoning("think".into()),
+                    StreamDelta::Text("café".into())
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_live_deltas_and_cancel_drops_stalled_body() {
+        for cancel_draw in [false, true] {
+            let (listener, backend) = listener().await;
+            let cancel = CancelSignal::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let callback = |delta| tx.send(delta).unwrap();
+            let draw = stream(&backend, &callback, Some(&cancel));
+            let serve = async {
+                let mut socket = accept(&listener).await;
+                socket.write_all(HEADERS).await.unwrap();
+                for (delta, expected) in [
+                    (
+                        json!({"reasoning":"first","content":""}),
+                        StreamDelta::Reasoning("first".into()),
+                    ),
+                    (
+                        json!({"reasoning":"","content":"second"}),
+                        StreamDelta::Text("second".into()),
+                    ),
+                    (
+                        json!({"reasoning_details":[{"type":"reasoning.summary","summary":"third"}]}),
+                        StreamDelta::Reasoning("third".into()),
+                    ),
+                ] {
+                    chunk(&mut socket, event(&delta, &Value::Null).as_bytes()).await;
+                    assert_eq!(timeout(DEADLINE, rx.recv()).await.unwrap(), Some(expected));
+                }
+                if cancel_draw {
+                    // Yield until the client has reached its next chunk read.
+                    tokio::task::yield_now().await;
+                    cancel.cancel();
+                } else {
+                    chunk(&mut socket, DONE.as_bytes()).await;
+                }
+                socket
+            };
+            let (result, _open_socket) = tokio::join!(draw, serve);
+            assert!(rx.try_recv().is_err());
+            if cancel_draw {
+                let err = result.unwrap_err();
+                assert!(!err.is_retryable());
+                let BackendError::Cancelled {
+                    partial: Some(partial),
+                } = err
+                else {
+                    panic!("{err:?}")
+                };
+                assert_eq!(
+                    partial.content,
+                    [
+                        ContentBlock::Reasoning {
+                            text: "firstthird".into(),
+                            opaque: None
+                        },
+                        ContentBlock::Text("second".into()),
+                    ]
+                );
+                assert_eq!(partial.usage, map_usage(&Value::Null));
+                assert_eq!(partial.cost_usd, None);
+            } else {
+                assert_eq!(result.unwrap().text(), "second");
+            }
+            assert!(
+                timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancels_before_post_and_during_headers() {
+        let server = MockServer::start().await;
+        let cancel = CancelSignal::new();
+        cancel.cancel();
+        let backend = OpenRouterBackend::new("m", server.uri());
+        assert!(matches!(
+            stream(&backend, &|_| panic!(), Some(&cancel)).await,
+            Err(BackendError::Cancelled { partial: None })
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let (listener, backend) = listener().await;
+        let cancel = CancelSignal::new();
+        let serve = async {
+            let socket = accept(&listener).await;
+            cancel.cancel();
+            socket
+        };
+        let (result, _open_socket) =
+            tokio::join!(stream(&backend, &|_| panic!(), Some(&cancel)), serve);
+        assert!(matches!(
+            result,
+            Err(BackendError::Cancelled { partial: None })
+        ));
+    }
+
+    #[tokio::test]
+    async fn callback_cancellation_suppresses_remaining_buffered_deltas() {
+        for cancel_on_reasoning in [false, true] {
+            let body = event(
+                &json!({"reasoning":"first","content":"second"}),
+                &Value::Null,
+            ) + &event(&json!({"content":"third"}), &Value::Null)
+                + DONE;
+            let (_server, backend) = mock_stream(body).await;
+            let cancel = CancelSignal::new();
+            let seen = Mutex::new(Vec::new());
+            let callback = |delta| {
+                if cancel_on_reasoning || matches!(delta, StreamDelta::Text(_)) {
+                    cancel.cancel();
+                }
+                seen.lock().unwrap().push(delta);
+            };
+            let result = stream(&backend, &callback, Some(&cancel)).await;
+            let Err(BackendError::Cancelled {
+                partial: Some(turn),
+            }) = result
+            else {
+                panic!("{result:?}")
+            };
+            let mut expected = vec![StreamDelta::Reasoning("first".into())];
+            if !cancel_on_reasoning {
+                expected.push(StreamDelta::Text("second".into()));
+            }
+            assert_eq!(*seen.lock().unwrap(), expected);
+            assert_eq!(turn.text(), if cancel_on_reasoning { "" } else { "second" });
+        }
+    }
+
+    #[tokio::test]
+    async fn assembled_turn_matches_buffered_turn() {
+        let encrypted = json!({"type":"reasoning.encrypted","data":"opaque","index":0});
+        let text_detail = json!({"type":"reasoning.text","text":"thinking","index":1});
+        let usage = json!({
+            "prompt_tokens":24,"completion_tokens":7,
+            "prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":6},
+            "completion_tokens_details":{"reasoning_tokens":3},"cost":0.004,
+        });
+        for (finish, with_tools, accounting) in [
+            ("stop", false, Value::Null),
+            ("length", false, Value::Null),
+            ("tool_calls", false, Value::Null),
+            ("unrecognized", false, Value::Null),
+            ("stop", true, usage),
+        ] {
+            let mut body = event(
+                &json!({"reasoning_details":[encrypted],"content":"one"}),
+                &Value::Null,
+            );
+            let mut message =
+                json!({"content":"one two","reasoning_details":[encrypted,text_detail]});
+            if with_tools {
+                body += &event(
+                    &json!({"tool_calls":[
+                        {"index":1,"id":"b","function":{"name":"beta","arguments":"["}},
+                        {"index":0,"id":"a","function":{"name":"al","arguments":"{\"x\":"}},
+                    ]}),
+                    &Value::Null,
+                );
+                body += &event(
+                    &json!({"tool_calls":[
+                        {"index":1,"function":{"arguments":"1]"}},
+                        {"index":0,"function":{"name":"pha","arguments":"true}"}},
+                    ]}),
+                    &Value::Null,
+                );
+                message["tool_calls"] = json!([
+                    {"id":"a","function":{"name":"alpha","arguments":"{\"x\":true}"}},
+                    {"id":"b","function":{"name":"beta","arguments":"[1]"}},
+                ]);
+            }
+            body += &event(
+                &json!({"reasoning_details":[text_detail],"content":" two"}),
+                &json!(finish),
+            );
+            if !accounting.is_null() {
+                write!(
+                    body,
+                    "data: {}\n\n",
+                    json!({"choices":[],"usage":accounting})
+                )
+                .unwrap();
+            }
+            body += DONE;
+            let buffered =
+                json!({"choices":[{"message":message,"finish_reason":finish}],"usage":accounting});
+            let expected = parse_turn(&buffered, "").unwrap();
+            let (_server, backend) = mock_stream(body).await;
+            let result = stream(&backend, &|_| {}, None).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_failures_and_redacted_raw_payloads() {
+        let incomplete = |call| event(&json!({"tool_calls":[call]}), &Value::Null) + DONE;
+        for (body, expected, redacted) in [
+            (
+                "data: malformed dummy-token\n\n".into(),
+                "invalid JSON",
+                true,
+            ),
+            (
+                incomplete(
+                    json!({"index":0,"id":"id","function":{"name":"tool","arguments":"dummy-token"}}),
+                ),
+                "invalid tool arguments",
+                true,
+            ),
+            (
+                incomplete(json!({"index":0,"id":"dummy-token","function":{"arguments":"{}"}})),
+                "invalid tool call",
+                true,
+            ),
+            (
+                incomplete(json!({"index":0,"function":{"name":"tool","arguments":"{}"}})),
+                "invalid tool call",
+                false,
+            ),
+            (
+                incomplete(json!({"id":"id"})),
+                "missing tool call index",
+                false,
+            ),
+            (
+                event(&json!({"content":42}), &Value::Null),
+                "invalid response content",
+                false,
+            ),
+            (
+                event(&json!({"tool_calls":false}), &Value::Null),
+                "invalid tool calls",
+                false,
+            ),
+            (
+                event(&json!({"content":"hello"}), &json!("stop")),
+                "stream ended before [DONE]",
+                false,
+            ),
+        ] {
+            let (_server, backend) = mock_stream(body).await;
+            let backend = backend.with_api_key("dummy-token".into());
+            let result = stream(&backend, &|_| {}, None).await;
+            let Err(BackendError::Protocol {
+                message,
+                raw: Some(raw),
+            }) = result
+            else {
+                panic!("{result:?}")
+            };
+            assert_eq!(message, expected);
+            assert!(!raw.contains("dummy-token"));
+            assert_eq!(raw.contains("<redacted>"), redacted);
+        }
+
+        let mut frame = SseFrame::default();
+        frame.push(b"data: \xff\n").unwrap();
+        assert!(matches!(
+            frame.push(b"\n"),
+            Err(BackendError::Protocol { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_error_classification_matches_buffered_path() {
+        for (http_status, code, retry) in [
+            (429, json!(429), "12"),
+            (401, json!(401), "0"),
+            (200, json!("401"), "0"),
+            (200, json!(503), "0"),
+        ] {
+            let server = MockServer::start().await;
+            let error = json!({"error":{"code":code,"message":"rejected dummy-token"}});
+            let buffered = ResponseTemplate::new(http_status)
+                .insert_header("retry-after", retry)
+                .set_body_json(&error);
+            let streamed = if http_status == 200 {
+                ResponseTemplate::new(200)
+                    .set_body_raw(format!("data: {error}\n\n{DONE}"), "text/event-stream")
+            } else {
+                buffered.clone()
+            };
+            Mock::given(body_json(
+                serde_json::to_value(build_request_body("m", None, false, &request(&params())))
+                    .unwrap(),
+            ))
+            .respond_with(buffered)
+            .expect(1)
+            .mount(&server)
+            .await;
+            Mock::given(method("POST"))
+                .respond_with(streamed)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let backend =
+                OpenRouterBackend::new("m", server.uri()).with_api_key("dummy-token".into());
+            let buffered = backend.turn(&request(&params())).await.unwrap_err();
+            let streamed = stream(&backend, &|_| {}, None).await.unwrap_err();
+            assert_eq!(format!("{streamed:?}"), format!("{buffered:?}"));
+            match code.as_i64().unwrap_or(401) {
+                429 => assert!(matches!(streamed, BackendError::Transient {
+                    kind: TransientKind::RateLimit, retry_after: Some(delay)
+                } if delay == Duration::from_secs(12))),
+                401 => assert!(matches!(streamed, BackendError::Terminal {
+                    kind: TerminalKind::Auth, message
+                } if message == "rejected <redacted>")),
+                _ => assert!(matches!(
+                    streamed,
+                    BackendError::Transient {
+                        kind: TransientKind::ServerError,
+                        ..
+                    }
+                )),
+            }
+        }
+
+        let (listener, backend) = listener().await;
+        let backend = backend.with_read_timeout(Duration::from_millis(100));
+        let serve = async {
+            let mut socket = accept(&listener).await;
+            socket.write_all(HEADERS).await.unwrap();
+            socket
+        };
+        let (result, _open_socket) = tokio::join!(stream(&backend, &|_| {}, None), serve);
+        assert!(matches!(
+            result,
+            Err(BackendError::Transient {
+                kind: TransientKind::Timeout,
+                retry_after: None
+            })
+        ));
     }
 }
