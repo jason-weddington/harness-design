@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.19.1 - 2026-12-22
+#### Bug Fixes
+- (**deps**) bump serde_json to 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659 - (f070786) - Jason Weddington
+- (**talos**) state pruning must protect a keep path that does not exist yet under a symlinked root - (8b14fe1) - Jason Weddington
+#### Tests
+- (**harbor**) make _git_init ignore the GIT_DIR that git hooks export - (d2264fa) - Jason Weddington
+#### Miscellaneous Chores
+- (**test**) run at most 4 tests at once in every Rust check - (ae4c7f7) - Jason Weddington
+
+- - -
+
 ## 0.19.0 - 2026-12-18
 #### Features
 - (**anthropic**) implement SSE turn_stream, cancel, and output_config.effort - (9f8ea7e) - vortac-dispatch
