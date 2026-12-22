@@ -1,0 +1,4 @@
+# Shared build machines run several checks at once, so each check runs at most
+# 4 tests in parallel to keep unrelated tests from timing out.
+[profile.default]
+test-threads = 4

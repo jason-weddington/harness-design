@@ -25,8 +25,10 @@ Toolchain is pinned in `rust-toolchain.toml`. Every fresh clone runs `lefthook i
 ```bash
 cargo build --workspace
 cargo nextest run --workspace     # the test runner
-cargo test --doc --workspace      # nextest does NOT run doctests
+cargo test --doc --workspace -- --test-threads=4  # nextest does NOT run doctests
 ```
+
+Checks run at most 4 tests at once, and nextest reads that limit from `.config/nextest.toml`.
 
 Hooks (lefthook; `lefthook.yml` is the source of truth):
 

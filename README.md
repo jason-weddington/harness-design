@@ -30,7 +30,7 @@ lefthook install
 ```bash
 cargo build --workspace
 cargo nextest run --workspace      # fast test runner
-cargo test --doc --workspace       # doctests (nextest skips these)
+cargo test --doc --workspace -- --test-threads=4  # doctests (nextest skips these)
 ```
 
 ## Backends

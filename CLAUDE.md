@@ -200,7 +200,7 @@ Current status and the forward view live in [`docs/roadmap.md`](./docs/roadmap.m
 ```bash
 cargo build --workspace
 cargo nextest run --workspace     # fast test runner (the gate)
-cargo test --doc --workspace      # doctests — nextest does NOT run these
+cargo test --doc --workspace -- --test-threads=4  # doctests — nextest does NOT run these
 ```
 
 **This workspace ships BINARIES, and a green gate does not prove a binary does anything. Run it.** Before reporting that work on `talos` or `somnus` is done, invoke the actual command a user would invoke and read what comes back. `cargo run -p somnus -- run --project <ref>`, `talos run --help`, whatever the change claims to deliver.

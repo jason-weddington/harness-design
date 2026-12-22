@@ -44,7 +44,7 @@ pre-push:
         - run: ./scripts/docs-only.sh --push
     doctest:
       # nextest does NOT run doctests — without this they silently never run.
-      run: cargo test --doc --workspace
+      run: cargo test --doc --workspace -- --test-threads=4
       skip:
         - run: ./scripts/docs-only.sh --push
     machete:
