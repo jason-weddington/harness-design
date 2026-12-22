@@ -1617,6 +1617,35 @@ fn is_kept(candidate: &Path, keep: &[PathBuf]) -> bool {
     keep.iter().any(|k| k.starts_with(candidate))
 }
 
+/// The form(s) of one `keep` path that [`is_kept`] matches against.
+///
+/// A path that fully exists yields its canonical form. Otherwise (typically a
+/// file this run is about to create) `std::fs::canonicalize` fails, so the
+/// longest existing ancestor is canonicalized and the remaining components are
+/// re-appended; a relative path is first resolved against the process CWD.
+/// Without this, a root reached through a symlink would leave the keep path
+/// outside every canonical candidate.
+///
+/// This errs toward keeping. The literal path is always returned alongside the
+/// resolved one, so a missing path never protects less than its literal form,
+/// and it is the only form when no ancestor can be canonicalized. A `..` in the
+/// missing remainder is re-appended as-is, never collapsed, so the existing
+/// ancestor stays protected whatever the `..` would later resolve to.
+fn resolve_keep_path(path: &Path) -> Vec<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return vec![real];
+    }
+    let resolved = std::path::absolute(path).ok().and_then(|abs| {
+        abs.ancestors().find_map(|ancestor| {
+            let real = std::fs::canonicalize(ancestor).ok()?;
+            Some(real.join(abs.strip_prefix(ancestor).ok()?))
+        })
+    });
+    std::iter::once(path.to_path_buf())
+        .chain(resolved)
+        .collect()
+}
+
 /// Classify one candidate directory by age against `max_age`, apply the
 /// `keep` list, and remove it via `remove_dir_all` if both checks fall
 /// through — updating `report` in place. `label` is what gets recorded into
@@ -1725,10 +1754,7 @@ fn prune_state_root(
         return report;
     }
     let root = std::fs::canonicalize(talos_root).unwrap_or_else(|_| talos_root.to_path_buf());
-    let keep: Vec<PathBuf> = keep
-        .iter()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
+    let keep: Vec<PathBuf> = keep.iter().flat_map(|p| resolve_keep_path(p)).collect();
 
     let Ok(entries) = std::fs::read_dir(&root) else {
         return report;
@@ -5062,6 +5088,72 @@ mod tests {
         std::env::set_current_dir(&old_cwd).expect("restore cwd");
         assert_eq!(report2.kept_keep, 1, "cwd-relative keep must protect");
         assert!(keepme.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_not_yet_existing_path_under_symlinked_root() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let real_root = dir.path().join("real");
+        let aged = real_root.join("aged-task");
+        let sibling = real_root.join("sibling-task");
+        for p in [&aged, &sibling] {
+            std::fs::create_dir_all(p).unwrap();
+            age_dir(p, 40);
+        }
+        let link_root = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let report = prune_state_root(
+            &link_root,
+            SystemTime::now(),
+            Duration::from_secs(30 * SECS_PER_DAY),
+            &[link_root.join("aged-task").join("run.sqlite")],
+        );
+        assert_eq!(report.kept_keep, 1);
+        assert_eq!(report.removed, 1);
+        assert!(aged.exists());
+        assert!(!sibling.exists());
+    }
+
+    // Changes the process CWD, as `prune_keep_normalization_dotdot_and_cwd_relative`
+    // does; nextest runs each test in its own process, so the two cannot race.
+    #[test]
+    fn prune_keep_relative_not_yet_existing_path_protects_ancestor() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path().join("talos");
+        let aged = root.join("aged-task");
+        std::fs::create_dir_all(&aged).unwrap();
+        age_dir(&aged, 40);
+
+        let old_cwd = std::env::current_dir().expect("current_dir");
+        std::env::set_current_dir(&root).expect("set_current_dir");
+        let report = prune_state_root(
+            &root,
+            SystemTime::now(),
+            Duration::from_secs(30 * SECS_PER_DAY),
+            &[PathBuf::from("aged-task/offload/run.sqlite")],
+        );
+        std::env::set_current_dir(&old_cwd).expect("restore cwd");
+        assert_eq!(report.kept_keep, 1);
+        assert!(aged.exists());
+    }
+
+    #[test]
+    fn prune_keep_dotdot_in_missing_remainder_still_protects_ancestor() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let aged = dir.path().join("aged-task");
+        std::fs::create_dir_all(&aged).unwrap();
+        age_dir(&aged, 40);
+
+        let report = prune_state_root(
+            dir.path(),
+            SystemTime::now(),
+            Duration::from_secs(30 * SECS_PER_DAY),
+            &[aged.join("missing").join("..").join("..").join("other")],
+        );
+        assert_eq!(report.kept_keep, 1);
+        assert!(aged.exists());
     }
 
     #[test]
