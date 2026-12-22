@@ -171,8 +171,17 @@ def test_help(env: Env) -> None:
 
 def _git_init(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    # Git hooks export GIT_DIR and friends, which would redirect `init` to the real repository.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q", str(path)], env=clean, check=True)
     return path
+
+
+def test_git_init_ignores_hook_git_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    decoy = _git_init(tmp_path / "decoy")
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    repo = _git_init(tmp_path / "repo")
+    assert (repo / ".git").exists()
 
 
 USAGE_ERRORS: list[tuple[str, list[str]]] = [
