@@ -7,6 +7,8 @@
 //! complete JSON response, while [`ModelBackend::turn_stream`] reads SSE and
 //! delivers text and reasoning as they arrive. Both normalize the result
 //! into the types in [`crate::model`].
+//! Redacted thinking is stored as empty reasoning with an `anthropic-redacted:`
+//! prefix on its opaque data, which is stripped when replaying the block.
 //!
 //! ## Design pins (don't re-derive — implement as written)
 //!
@@ -402,7 +404,12 @@ enum WireContentBlock<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    RedactedThinking {
+        data: &'a str,
+    },
 }
+
+const REDACTED_OPAQUE_PREFIX: &str = "anthropic-redacted:";
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -467,6 +474,7 @@ impl WireContentBlock<'_> {
             | WireContentBlock::ToolUse { cache_control, .. }
             | WireContentBlock::ToolResult { cache_control, .. }
             | WireContentBlock::Thinking { cache_control, .. } => *cache_control = cc,
+            WireContentBlock::RedactedThinking { .. } => {}
         }
     }
 }
@@ -592,17 +600,17 @@ fn map_message(m: &Message) -> WireMessage<'_> {
                         input: &c.input,
                         cache_control: None,
                     }),
-                    // Reasoning blocks are only sent back when the provider
-                    // gave us an opaque signature to echo (cache continuity).
-                    // Without a signature, Anthropic rejects a thinking block
-                    // — so drop it rather than try to forge one.
+                    // Replay only reasoning carrying provider-supplied opaque data.
                     ContentBlock::Reasoning {
                         text,
-                        opaque: Some(sig),
-                    } => Some(WireContentBlock::Thinking {
-                        thinking: text,
-                        signature: sig,
-                        cache_control: None,
+                        opaque: Some(opaque),
+                    } => Some(match opaque.strip_prefix(REDACTED_OPAQUE_PREFIX) {
+                        Some(data) => WireContentBlock::RedactedThinking { data },
+                        None => WireContentBlock::Thinking {
+                            thinking: text,
+                            signature: opaque,
+                            cache_control: None,
+                        },
                     }),
                     ContentBlock::Reasoning { opaque: None, .. } => None,
                 })
@@ -644,6 +652,9 @@ enum ResponseBlock {
         thinking: String,
         #[serde(default)]
         signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
     },
 }
 
@@ -736,6 +747,10 @@ fn map_response(body: ResponseBody) -> (AssistantTurn, Option<String>) {
                 } => ContentBlock::Reasoning {
                     text: thinking,
                     opaque: signature,
+                },
+                ResponseBlock::RedactedThinking { data } => ContentBlock::Reasoning {
+                    text: String::new(),
+                    opaque: Some(format!("{REDACTED_OPAQUE_PREFIX}{data}")),
                 },
             })
             .collect(),
@@ -1045,6 +1060,7 @@ impl StreamAssembly {
         message.content.retain(|block| match block {
             ResponseBlock::Text { text } => !text.is_empty(),
             ResponseBlock::Thinking { thinking, .. } => !thinking.is_empty(),
+            ResponseBlock::RedactedThinking { .. } => true,
             ResponseBlock::ToolUse { .. } => false,
         });
         (!message.content.is_empty()).then(|| Box::new(map_response(message).0))
@@ -1227,6 +1243,9 @@ mod tests {
     const THINK_DELTA: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#;
     const SIGNATURE: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}"#;
     const THINK_STOP: &str = r#"{"type":"content_block_stop","index":0}"#;
+    const REDACTED_DATA: &str = "opaque+/=\\sample";
+    const REDACTED_START: &str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque+/=\\sample"}}"#;
+    const REDACTED_STOP: &str = r#"{"type":"content_block_stop","index":1}"#;
     const TEXT_START: &str =
         r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#;
     const TEXT_DELTA: &str =
@@ -1268,6 +1287,153 @@ mod tests {
 
     fn stream_reply(body: String) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    fn redacted_reasoning() -> ContentBlock {
+        ContentBlock::Reasoning {
+            text: String::new(),
+            opaque: Some(format!("anthropic-redacted:{REDACTED_DATA}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn redacted_thinking_round_trips_in_order() {
+        let server = MockServer::start().await;
+        let thinking = json!({"type":"thinking","thinking":"plan","signature":"signed"});
+        let redacted = json!({"type":"redacted_thinking","data":REDACTED_DATA});
+        let tool = json!({"type":"tool_use","id":"call-a","name":"search","input":{}});
+        let body = json!({
+            "content":[thinking, redacted, tool],
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":7,"output_tokens":1}
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                if req.body_json::<Value>().unwrap()["stream"] == true {
+                    stream_reply(sse(&[
+                        STREAM_START,
+                        THINK_START,
+                        THINK_DELTA,
+                        SIGNATURE,
+                        THINK_STOP,
+                        REDACTED_START,
+                        REDACTED_STOP,
+                        TOOL_START,
+                        r#"{"type":"content_block_stop","index":2}"#,
+                        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#,
+                        STREAM_STOP,
+                    ]))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(&body)
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let backend = mock_backend(&server);
+        let p = params();
+        let initial = [Message::User {
+            content: vec![UserBlock::Text("Search".into())],
+        }];
+        let mut req = TurnRequest {
+            messages: &initial,
+            ..stream_request(&p)
+        };
+        let buffered = backend.turn(&req).await.unwrap();
+        assert_eq!(
+            buffered.content,
+            [
+                ContentBlock::Reasoning {
+                    text: "plan".into(),
+                    opaque: Some("signed".into()),
+                },
+                redacted_reasoning(),
+                ContentBlock::ToolCall(ToolCallRequest {
+                    id: "call-a".into(),
+                    name: "search".into(),
+                    input: json!({}),
+                }),
+            ]
+        );
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let streamed = backend
+            .turn_stream(&req, &|delta| deltas.lock().unwrap().push(delta), None)
+            .await
+            .unwrap();
+        assert_eq!(streamed.content, buffered.content);
+        assert_eq!(
+            deltas.into_inner().unwrap(),
+            [StreamDelta::Reasoning("plan".into())]
+        );
+
+        let history = [
+            initial[0].clone(),
+            streamed.into(),
+            Message::User {
+                content: vec![UserBlock::ToolResult {
+                    call_id: "call-a".into(),
+                    content: "result".into(),
+                    is_error: false,
+                    images: vec![],
+                    documents: vec![],
+                }],
+            },
+        ];
+        req.messages = &history;
+        backend.turn(&req).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let replay = requests[2].body_json::<Value>().unwrap();
+        let mut cached_tool = tool;
+        cached_tool["cache_control"] = json!({"type":"ephemeral"});
+        assert_eq!(
+            replay["messages"][1]["content"],
+            json!([thinking, redacted, cached_tool])
+        );
+        assert_eq!(replay["messages"][2]["content"][0]["tool_use_id"], "call-a");
+    }
+
+    #[test]
+    fn redacted_thinking_skips_cache_breakpoint() {
+        let p = params();
+        let messages = [Message::Assistant {
+            content: vec![ContentBlock::Text("text".into()), redacted_reasoning()],
+        }];
+        let req = TurnRequest {
+            messages: &messages,
+            ..stream_request(&p)
+        };
+        let body = serde_json::to_value(build_request_body("m", &req, None)).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type":"text","text":"text"},
+                {"type":"redacted_thinking","data":REDACTED_DATA}
+            ])
+        );
+    }
+
+    #[test]
+    fn cancelled_turn_keeps_open_and_completed_redacted_thinking() {
+        let events = [
+            STREAM_START,
+            THINK_START,
+            THINK_STOP,
+            REDACTED_START,
+            REDACTED_STOP,
+        ];
+        for event_count in [4, 5] {
+            let mut assembly = StreamAssembly::default();
+            for event in &events[..event_count] {
+                assembly
+                    .apply(serde_json::from_str(event).unwrap(), &|delta| {
+                        panic!("unexpected delta: {delta:?}");
+                    })
+                    .unwrap();
+            }
+            assert_eq!(assembly.partial().unwrap().content, [redacted_reasoning()]);
+        }
     }
 
     #[tokio::test]
