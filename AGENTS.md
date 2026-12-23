@@ -6,6 +6,16 @@ This file is the repo's working agreement and stands on its own. `CLAUDE.md` hol
 
 A Cargo virtual workspace. `crates/harness` is the core library (model backends, engine loop, tools, the Ralph outer loop), `crates/talos` is the CLI and build-engine binary, `crates/somnus` is a nightly loop built on `harness` as a library. `harbor/` is a separate uv project (Python 3.12) holding the Harbor installed-agent adapter. This is production infrastructure: the published `talos` binary runs dispatch builds, and `somnus` runs unattended. A change here can break a consumer nobody is watching.
 
+## Where we are: in daily use, no customers
+
+Jason's own projects are the only known users, and nobody pays for this. Vortac builds the `harness` crate in from a pinned commit as its built-in coding tool, dispatch hosts run the published `talos` binary, and `somnus` updates a live knowledge base every night. What comes next is Vortac's launch, when its customers will run this code; the date is in Vortac's own `AGENTS.md`. Judge every decision against that:
+
+- Build what Vortac's launch or today's daily use needs. If neither would miss it, stop and tell the lead.
+- We update every consumer ourselves, so a bug gets fixed forward. Handle problems that have happened or plainly will, not ones nobody has seen.
+- Four things must be right even now: never lose or damage the user's files, transcripts or knowledge base; never leak a secret (this repo is public); never report work as done without evidence; and never break an unattended run silently.
+
+The lead updates this section when Vortac launches.
+
 ## How work happens
 
 The Vortac factory builds and lands work. A task goes on the Vortac board (project `harness-design`), is groomed adversarially into a spec with acceptance criteria, built by a builder runner on its own branch, reviewed against the spec, and landed by the factory after the gate passes. Branches look like `feat/<task-id-suffix>-<slug>`. Builders commit on their branch and never push to `main`; the factory squash-lands.
