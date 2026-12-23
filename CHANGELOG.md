@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.19.2 - 2026-12-23
+#### Bug Fixes
+- (**anthropic**) decode redacted_thinking blocks and send them back unchanged - (e92c274) - Jason Weddington
+#### Documentation
+- say what stage the project is at in AGENTS.md - (d7ed83f) - Jason Weddington, *Claude Opus 5.6*
+
+- - -
+
 ## 0.19.1 - 2026-12-22
 #### Bug Fixes
 - (**deps**) bump serde_json to 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659 - (f070786) - Jason Weddington
