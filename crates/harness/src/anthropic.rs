@@ -3560,6 +3560,56 @@ mod tests {
 mod image_tests {
     use super::*;
     #[test]
+    fn request_places_tool_result_before_user_text_in_the_same_message() {
+        let messages = [
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                    id: "drill".into(),
+                    name: "listen".into(),
+                    input: serde_json::json!({}),
+                })],
+            },
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "drill".into(),
+                        content: "Ready".into(),
+                        is_error: false,
+                        images: vec![],
+                        documents: vec![],
+                    },
+                    UserBlock::Text("My answer".into()),
+                ],
+            },
+        ];
+        let params = crate::model::SamplingParams {
+            max_tokens: 123,
+            temperature: None,
+            stop_sequences: vec![],
+            effort: None,
+        };
+        let req = crate::model::TurnRequest {
+            system: None,
+            messages: &messages,
+            tools: &[],
+            params: &params,
+        };
+        let body = serde_json::to_value(build_request_body("m", &req, None)).unwrap();
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["role"], "assistant");
+        assert_eq!(wire[0]["content"][0]["id"], "drill");
+        assert_eq!(wire[1]["role"], "user");
+        let blocks = wire[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[0]["tool_use_id"], "drill");
+        assert_eq!(blocks[0]["content"], "Ready");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "My answer");
+    }
+
+    #[test]
     fn image_less_full_request_keeps_legacy_bytes() {
         let messages = vec![Message::User {
             content: vec![UserBlock::ToolResult {

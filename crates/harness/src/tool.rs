@@ -139,6 +139,10 @@ pub struct ToolResult {
     pub offload_path: Option<PathBuf>,
     /// Whether this result represents a (steering) error rather than success.
     pub is_error: bool,
+    /// End a conversational turn after the tool batch unless user input is queued.
+    /// Ignored under `StopPolicy::RequireFinish`. The caller decides whether to mark an error result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_turn: bool,
     /// Image attachments, separate from text and offloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::model::ToolImage>,
@@ -148,6 +152,13 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
+    /// Mark this result as ending the conversational turn.
+    #[must_use]
+    pub fn ending_turn(mut self) -> Self {
+        self.ends_turn = true;
+        self
+    }
+
     /// Attach native documents to this result.
     #[must_use]
     pub fn with_documents(mut self, documents: Vec<crate::model::ToolDocument>) -> Self {
@@ -168,6 +179,7 @@ impl ToolResult {
             detail: None,
             offload_path: None,
             is_error: false,
+            ends_turn: false,
             images: Vec::new(),
             documents: Vec::new(),
         }
@@ -181,6 +193,7 @@ impl ToolResult {
             detail: None,
             offload_path: None,
             is_error: true,
+            ends_turn: false,
             images: Vec::new(),
             documents: Vec::new(),
         }
@@ -207,6 +220,7 @@ impl ToolResult {
                 detail: Some(detail),
                 offload_path: None,
                 is_error: false,
+                ends_turn: false,
                 images: Vec::new(),
                 documents: Vec::new(),
             };
@@ -223,6 +237,7 @@ impl ToolResult {
             detail: Some(marked),
             offload_path: Some(offload_path),
             is_error: false,
+            ends_turn: false,
             images: Vec::new(),
             documents: Vec::new(),
         }
@@ -345,6 +360,27 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn tool_result_serde_preserves_unmarked_bytes_and_round_trips_the_mark() {
+        let legacy = r#"{"summary":"done","detail":null,"offload_path":null,"is_error":false}"#;
+        let unmarked = ToolResult::ok("done");
+        assert_eq!(serde_json::to_string(&unmarked).unwrap(), legacy);
+        assert_eq!(
+            serde_json::from_str::<ToolResult>(legacy).unwrap(),
+            unmarked
+        );
+        assert!(!ToolResult::error("failed").ends_turn);
+        assert!(!ToolResult::with_detail("done", "detail", &ToolCtx::stub()).ends_turn);
+
+        let marked = ToolResult::error("failed").ending_turn();
+        let serialized = serde_json::to_value(&marked).unwrap();
+        assert_eq!(serialized["ends_turn"], true);
+        assert_eq!(
+            serde_json::from_value::<ToolResult>(serialized).unwrap(),
+            marked
+        );
+    }
 
     #[test]
     fn ok_and_error_constructors_set_flags() {

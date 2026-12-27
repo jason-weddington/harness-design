@@ -2541,6 +2541,57 @@ mod tests {
     // ---- request side: reasoning echoed, tool results carried --------------
 
     #[tokio::test]
+    async fn request_places_tool_result_before_user_text_in_the_same_message() {
+        let server = MockServer::start().await;
+        mount_ok(
+            &server,
+            &converse_body(
+                &json!([{"text": "ok"}]),
+                "end_turn",
+                &json!({"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}),
+            ),
+        )
+        .await;
+        let messages = [
+            Message::Assistant {
+                content: vec![ContentBlock::ToolCall(crate::model::ToolCallRequest {
+                    id: "drill".into(),
+                    name: "listen".into(),
+                    input: serde_json::json!({}),
+                })],
+            },
+            Message::User {
+                content: vec![
+                    UserBlock::ToolResult {
+                        call_id: "drill".into(),
+                        content: "Ready".into(),
+                        is_error: false,
+                        images: vec![],
+                        documents: vec![],
+                    },
+                    UserBlock::Text("My answer".into()),
+                ],
+            },
+        ];
+        let req = request(&messages, &[], None);
+        backend(&server.uri()).turn(&req).await.unwrap();
+
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["role"], "assistant");
+        assert_eq!(wire[0]["content"][0]["toolUse"]["toolUseId"], "drill");
+        assert_eq!(
+            wire[1],
+            json!({"role": "user", "content": [
+                {"toolResult": {"toolUseId": "drill", "content": [{"text": "Ready"}], "status": "success"}},
+                {"text": "My answer"}
+            ]})
+        );
+    }
+
+    #[tokio::test]
     async fn echoes_signed_reasoning_and_carries_tool_result_on_request() {
         let server = MockServer::start().await;
         mount_ok(

@@ -110,7 +110,8 @@
 //! 4. If the turn made no tool calls, stop ([`LoopOutcome::StoppedWithoutFinish`]).
 //! 5. Otherwise execute each call in order, collecting fed-back results into a
 //!    single [`Message::User`]. When an executed call is `finish`, the loop
-//!    verifies (or accepts) the claim per the invariant above.
+//!    verifies (or accepts) the claim per the invariant above. In conversational
+//!    mode, a marked result can end the turn after the batch is checkpointed.
 //! 6. If the cap is reached before the model reaches an accepted finish, stop
 //!    ([`LoopOutcome::MaxIterations`]).
 //!
@@ -490,8 +491,7 @@ impl TurnInbox {
     }
 }
 
-/// How the engine loop treats a model turn that makes no tool calls
-/// (`calls.is_empty()` and `stop_reason != StopReason::MaxTokens`).
+/// How the engine loop decides when to end a run or conversational turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StopPolicy {
     /// Autonomous single-task mode (the default): the agent must call
@@ -501,7 +501,8 @@ pub enum StopPolicy {
     #[default]
     RequireFinish,
     /// Interactive conversational mode: a turn with no tool calls (and not
-    /// truncated at `max_tokens`) is a clean conversational turn completion.
+    /// truncated at `max_tokens`) or a tool batch containing a result marked
+    /// with [`ToolResult::ending_turn`] completes the turn unless user input is queued.
     /// [`FinishTool`] and finish-recovery nudges are disabled, the user seed
     /// is sent without the `# Task` wrapper, and the persisted
     /// [`RunRecord::disposition`] is left `None` so subsequent turns can
@@ -1548,8 +1549,8 @@ pub enum LoopOutcome {
     /// claim. Carries the post-verification [`Disposition`]; a `Done`
     /// here has evidence by construction (see [`Verification`]).
     Finished(Disposition),
-    /// A turn produced no tool calls (the model ended its turn without
-    /// finishing). The loop has nothing to feed back, so it stops.
+    /// The model stopped without calling a tool or a conversational tool batch
+    /// completed with a result marked with [`ToolResult::ending_turn`].
     StoppedWithoutFinish,
     /// The hard `max_iterations` cap was reached before the agent reached an
     /// accepted finish. Repeated `finish(done)` claims that fail verification
@@ -2904,13 +2905,14 @@ pub async fn run_persisted(
 ///   is appended.
 /// - Appends `config.task` directly as a [`UserBlock::Text`] without the
 ///   `# Task` wrapper used by single-shot task runs (coalescing into the
-///   trailing [`Message::User`] if crash reconciliation or an earlier
-///   pre-response abort left a user message at the tail, preserving strict
+///   trailing [`Message::User`] when a completed tool batch, crash reconciliation
+///   or an earlier pre-response abort left a user message there, preserving strict
 ///   User/Assistant alternation).
 /// - Forces [`StopPolicy::EndTurn`] so [`FinishTool`] and finish-recovery
-///   nudges are disabled, and a model response with no tool calls (`stop_reason
-///   != StopReason::MaxTokens`) completes cleanly with `record.disposition`
-///   left `None` for the next conversational turn.
+///   nudges are disabled. An untruncated response with no tool calls or a
+///   completed tool batch with a result marked with [`ToolResult::ending_turn`]
+///   ends the turn if no user input is queued. The record's disposition stays
+///   `None` for the next conversational turn.
 #[allow(clippy::too_many_lines)]
 pub async fn run_turn(
     backend: &impl model::ModelBackend,
@@ -5505,6 +5507,7 @@ async fn run_loop_body(
         // unrecognized or missing disposition is likewise fed back as an
         // `is_error=true` result and the batch continues.
         let mut results = Vec::with_capacity(calls.len());
+        let mut batch_ends_turn = false;
         let mut finish: Option<Disposition> = None;
         // Per-iteration mutation flag — reset before the per-call loop. A
         // successful `edit_file`/`bash` latches it (driving the end-of-iteration
@@ -5788,6 +5791,7 @@ async fn run_loop_body(
                     }
                     writer.emit("tool_result", event);
                 }
+                batch_ends_turn |= result.ends_turn;
                 let images = audited_tool_images(&result, &call.id, &call.name, writer);
                 let documents = audited_tool_documents(&result, &call.id, &call.name, writer);
                 results.push(UserBlock::ToolResult {
@@ -5832,6 +5836,7 @@ async fn run_loop_body(
                 .map(TurnInbox::drain)
                 .unwrap_or_default();
             if !injected.is_empty() {
+                batch_ends_turn = false;
                 let count = injected.len();
                 results.extend(injected.into_iter().map(UserBlock::Text));
                 if let Some(sink) = &config.event_sink {
@@ -6032,16 +6037,17 @@ async fn run_loop_body(
             );
         }
 
-        // Non-terminal end of iteration: write the end-of-iteration checkpoint
-        // so a crash here loses at most the current iteration's tool results
-        // (already in messages). The wall-clock breach check no longer runs
-        // here — it moved to the TOP of the loop (before each `backend.turn`)
-        // plus one post-loop evaluation, both above/below this block.
+        // Checkpoint the complete tool batch before continuing or returning
+        // control to the conversational caller. The wall-clock breach check runs
+        // before each model request and when the loop reaches its iteration cap.
         if let (Some(ctx), Some(p)) = (persist.as_mut(), persistence) {
             ctx.record.messages.clone_from(&messages);
             stamp_compaction_facts(&mut ctx.record, stats);
             ctx.record.budgets.consumed = budget_consumed_now(&initial_consumed, stats);
             p.store.checkpoint(&ctx.rid, &ctx.record).await?;
+        }
+        if batch_ends_turn && config.stop_policy == StopPolicy::EndTurn {
+            return Ok(LoopOutcome::StoppedWithoutFinish);
         }
     }
 
@@ -22477,6 +22483,207 @@ mod tests {
                 content: vec![UserBlock::Text("List files in the repo please.".into())],
             }
         );
+    }
+
+    struct ConversationTool(EchoTool);
+
+    #[async_trait]
+    impl Tool for ConversationTool {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            self.0.schema()
+        }
+
+        async fn run(&self, input: serde_json::Value, ctx: &ToolCtx) -> ToolResult {
+            let ends_turn = input["end"] == true;
+            let result = self.0.run(input, ctx).await;
+            if ends_turn {
+                result.ending_turn()
+            } else {
+                result
+            }
+        }
+    }
+
+    struct StreamingScript(MockBackend);
+
+    #[async_trait]
+    impl ModelBackend for StreamingScript {
+        async fn turn(&self, _req: &model::TurnRequest<'_>) -> Result<AssistantTurn, BackendError> {
+            panic!("expected the streaming entry point");
+        }
+
+        async fn turn_stream(
+            &self,
+            req: &model::TurnRequest<'_>,
+            on_delta: &(dyn Fn(model::StreamDelta) + Send + Sync),
+            _cancel: Option<&model::CancelSignal>,
+        ) -> Result<AssistantTurn, BackendError> {
+            let turn = self.0.turn(req).await?;
+            on_delta(model::StreamDelta::Text(turn.text()));
+            Ok(turn)
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn marked_tool_batch_ends_turn_and_checkpoints_for_the_next_user_message() {
+        use super::EngineEvent::{
+            AssistantTurn as TurnEvent, TextDelta, ToolCallResult, ToolCallStarted,
+        };
+
+        for (max_iterations, mark_first) in [(5, true), (1, false)] {
+            let dir = TempDir::new().unwrap();
+            let db = dir.path().join("conversation.sqlite");
+            let mut persistence = Persistence {
+                store: Arc::new(SqliteRunStore::open(&db).unwrap()),
+                task_id: "conversation".into(),
+                attempt_n: 1,
+                model_label: "test".into(),
+                backend_settings: None,
+            };
+            let rid = run_id(&persistence.task_id, persistence.attempt_n);
+            let sink = Arc::new(RecordingEventSink::default());
+            let config =
+                RunConfig::new("Start an exercise", max_iterations).with_event_sink(sink.clone());
+            let mut tools = ToolRegistry::new();
+            tools.register("echo", Arc::new(ConversationTool(EchoTool)));
+            let ctx = ToolCtx::stub();
+            let assistant = vec![
+                ContentBlock::Text("Listen to this.".into()),
+                tool_call("first", "echo", serde_json::json!({"end": mark_first})),
+                tool_call("second", "echo", serde_json::json!({"end": !mark_first})),
+            ];
+            let backend = StreamingScript(MockBackend::from_turns(vec![turn_with(
+                assistant.clone(),
+                StopReason::ToolUse,
+            )]));
+
+            let turn = super::run_turn(&backend, &tools, &ctx, &config, &persistence)
+                .await
+                .unwrap();
+            assert!(matches!(turn.outcome, LoopOutcome::StoppedWithoutFinish));
+            assert_eq!(backend.0.calls(), 1);
+            {
+                let events = sink.events.lock().unwrap();
+                assert!(
+                    matches!(events.as_slice(), [
+                    TextDelta { text: delta, .. },
+                    TurnEvent { text, tool_calls, .. },
+                    ToolCallStarted { call_id: first_start, .. },
+                    ToolCallResult { call_id: first_result, .. },
+                    ToolCallStarted { call_id: second_start, .. },
+                    ToolCallResult { call_id: second_result, .. },
+                ] if delta == "Listen to this." && text == delta && tool_calls.len() == 2
+                    && first_start == "first" && first_result == "first"
+                    && second_start == "second" && second_result == "second"),
+                    "{events:?}"
+                );
+            }
+
+            persistence.store = Arc::new(SqliteRunStore::open(&db).unwrap());
+            let record = persistence.store.load(&rid).await.unwrap().unwrap();
+            assert!(record.disposition.is_none());
+            assert_eq!(record.messages.len(), 3);
+            assert_eq!(
+                record.messages[1],
+                Message::Assistant { content: assistant }
+            );
+            let Message::User { content } = &record.messages[2] else {
+                panic!("expected tool results");
+            };
+            assert!(matches!(content.as_slice(), [
+                UserBlock::ToolResult { call_id: first, content: first_result, is_error: false, .. },
+                UserBlock::ToolResult { call_id: second, content: second_result, is_error: false, .. },
+            ] if first == "first" && second == "second"
+                && first_result == &format!(r#"{{"end":{mark_first}}}"#)
+                && second_result == &format!(r#"{{"end":{}}}"#, !mark_first)));
+
+            let next = MockBackend::from_turns(vec![turn_with(vec![], StopReason::EndTurn)]);
+            let next_config = RunConfig::new("My answer", 1);
+            super::run_turn(&next, &tools, &ctx, &next_config, &persistence)
+                .await
+                .unwrap();
+            let mut expected = content.clone();
+            expected.push(UserBlock::Text("My answer".into()));
+            assert_eq!(
+                next.last_messages().last(),
+                Some(&Message::User { content: expected })
+            );
+
+            let events = persistence.store.list_events(&rid).await.unwrap();
+            let tool_events: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        Event::ToolCallStarted { .. } | Event::ToolCallResult { .. }
+                    )
+                })
+                .collect();
+            assert!(
+                matches!(tool_events.as_slice(), [
+                Event::ToolCallStarted { call_id: first, .. },
+                Event::ToolCallResult { is_error: false, .. },
+                Event::ToolCallStarted { call_id: second, .. },
+                Event::ToolCallResult { is_error: false, .. },
+            ] if first == "first" && second == "second"),
+                "{tool_events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn marked_tool_result_continues_with_inbox_input_or_when_finish_is_required() {
+        for has_inbox_input in [false, true] {
+            let mut tools = ToolRegistry::new();
+            tools.register("echo", Arc::new(ConversationTool(EchoTool)));
+            let backend = MockBackend::from_turns(vec![
+                turn_with(
+                    vec![tool_call("call", "echo", serde_json::json!({"end": true}))],
+                    StopReason::ToolUse,
+                ),
+                turn_with(
+                    vec![ContentBlock::Text("Reply".into())],
+                    StopReason::EndTurn,
+                ),
+            ]);
+            let ctx = ToolCtx::stub();
+            let config = RunConfig::new("Prompt", 5);
+            let result = if has_inbox_input {
+                let inbox = super::TurnInbox::new();
+                inbox.push("Queued reply");
+                super::run_turn(
+                    &backend,
+                    &tools,
+                    &ctx,
+                    &config.with_turn_inbox(inbox),
+                    &stream_test_persistence(),
+                )
+                .await
+                .unwrap()
+            } else {
+                run(&backend, &tools, &ctx, &config).await
+            };
+            assert!(matches!(result.outcome, LoopOutcome::StoppedWithoutFinish));
+            assert_eq!(backend.calls(), 2);
+            let messages = backend.last_messages();
+            let Some(Message::User { content }) = messages.last() else {
+                panic!("expected the tool result");
+            };
+            assert!(
+                matches!(content.first(), Some(UserBlock::ToolResult { call_id, .. }) if call_id == "call")
+            );
+            let trailing = if has_inbox_input {
+                vec![UserBlock::Text("Queued reply".into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(content[1..], trailing);
+        }
     }
 
     #[tokio::test]
