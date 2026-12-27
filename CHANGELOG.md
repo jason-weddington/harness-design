@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.20.0 - 2026-12-27
+#### Features
+- (**harness**) let a tool result end a conversational turn - (24fc89b) - Jason Weddington
+
+- - -
+
 ## 0.19.2 - 2026-12-23
 #### Bug Fixes
 - (**anthropic**) decode redacted_thinking blocks and send them back unchanged - (e92c274) - Jason Weddington
