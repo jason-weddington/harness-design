@@ -8,7 +8,7 @@ A Cargo virtual workspace. `crates/harness` is the core library (model backends,
 
 ## Where we are: in daily use, no customers
 
-Jason's own projects are the only known users, and nobody pays for this. Vortac builds the `harness` crate in from a pinned commit as its built-in coding tool, dispatch hosts run the published `talos` binary, and `somnus` updates a live knowledge base every night. What comes next is Vortac's launch, when its customers will run this code; the date is in Vortac's own `AGENTS.md`. Judge every decision against that:
+Jason's own projects are the only known users, and nobody pays for this. Vortac builds the `harness` crate in from a pinned commit as its built-in coding tool, and the voice engine behind Language Tutor builds it in from a release tag. The published `talos` binary has no production consumer since Agent GTD dispatch was retired in December 2026, though it is still used by hand and for benchmarks; the nightly `somnus` job is switched off. What comes next is Vortac's launch, when its customers will run this code; the date is in Vortac's own `AGENTS.md`. Judge every decision against that:
 
 - Build what Vortac's launch or today's daily use needs. If neither would miss it, stop and tell the lead.
 - We update every consumer ourselves, so a bug gets fixed forward. Handle problems that have happened or plainly will, not ones nobody has seen.
@@ -61,7 +61,7 @@ Release is decoupled from deploy. At a meaningful boundary run `./release.sh`: i
 
 To publish a talos binary mid-work without a release, commit first (the version token embeds HEAD's short SHA, so the tree must be clean), then run `./scripts/publish-talos.sh`. It builds the Linux arches against a pinned glibc floor, uploads to the artifact host named by `TALOS_PUBLISH_HOST` (environment or the gitignored `publish.local.env`; there is no default), and advances `latest` only after every binary uploads. The macOS binary is published separately by `scripts/publish-talos-mac.sh` on a Mac. Host names, the artifact host and the fleet-pull command are maintainer-local and live outside this repo.
 
-Dispatch hosts run a published binary rather than compiling talos themselves, so after a talos-affecting merge the binary must be republished before the fleet picks it up. Verify each host's installed version token carries `git rev-parse --short HEAD`.
+The Agent GTD dispatch fleet is retired, so a release has no fleet-update step. Vortac and the voice engine pick up a change when their own pin moves: after a release, tell the lead of the project that needs it which tag to use.
 
 ## Knowledge and docs
 

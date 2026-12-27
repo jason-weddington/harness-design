@@ -12,17 +12,10 @@ design records. But the learning goal is no longer what the work serves.
 
 **What depends on this code today:**
 
-- **`talos` is a dispatch build engine on the fleet.** Four hosts run a published
-  binary that this repo cuts; GTD items on several boards route to `talos-glm`,
-  `talos-glm-flash` and `talos-qwen`, and a regression here stops real work.
-- **`talos` grooms this project's own backlog**, and another project's — the
-  talos-flow port of groom-to-ready is the default grooming engine here (see below),
-  so the harness argues the specs that then build the harness.
-- **`somnus` is a nightly production loop** built on `harness` as a library: the
-  personal KB's map-maintenance job, running unattended against a metered lane and
-  writing to a live knowledge base. It is the first external consumer, and the
-  reason several seams exist (`ChangeObserver`, the exported billed-token and
-  pricing definitions, the budget predicates).
+- **Vortac builds the `harness` crate in** from a pinned commit, as its built-in coding tool. A regression here stops real work once the pin moves.
+- **The voice engine behind Language Tutor builds `harness` in** from a release tag and drives it through `run_turn`.
+- **The `talos` binary has no production consumer now.** The Agent GTD dispatch fleet it served was retired in December 2026. It is still used by hand and for benchmarks.
+- **`somnus`, the personal KB's nightly map job, is switched off.** It was the first external consumer and the reason several seams exist (`ChangeObserver`, the exported billed-token and pricing definitions, the budget predicates).
 
 **The practical consequence:** a change here is not a study exercise whose cost is
 your own time. Breaking a seam breaks a consumer that runs at 3am with nobody
@@ -33,9 +26,7 @@ this, not in spite of it.
 ## Goals
 
 - **Serve the consumers above without regressions.** That is now the first goal.
-- **Concrete use case: a build engine for Agent GTD.** This harness serves as a
-  headless-dispatch build engine — the thing that picks up a groomed GTD task and
-  executes it autonomously, alongside the existing Claude Code engine.
+- **Concrete use case: an embedded agent engine.** Vortac runs it as a coding agent on groomed tasks, and the voice engine runs it as a conversation loop. Both use the library, not the CLI.
 - **Keep learning the design space in the open.** The design records in `docs/design/`
   and the session history are deliberate artefacts, not a by-product; see the session
   discipline below for what that means now that the project ships.
@@ -243,6 +234,8 @@ Decoupled from deploy (matches the Python projects). At a meaningful boundary ru
 **Maintainer-local steering.** Anything that names a lab host, domain or private path lives in the gitignored `CLAUDE.local.md`, which the maintainer links into the checkout and Claude Code loads alongside this file: which machine releases and publishes, the artifact host, the fleet pull command and the current host list. When it is absent, this file is the whole story.
 
 ## Talos fleet binary (build + push without a release)
+
+**The Agent GTD dispatch fleet is retired (December 2026), so skip step 2 below and the per-host checks.** Publishing still works, and `release.sh` still does it. The rest of this section describes how the fleet worked.
 
 Talos is self-hosting — the binary changes every wave — so the dispatch hosts run a *published* binary rather than compiling it themselves. A release republishes it automatically (above). To push a fresh binary **mid-work, without cutting a release** — e.g. you just merged a talos-affecting change and want the fleet on it before the next dispatch — run the two-step flow by hand:
 
