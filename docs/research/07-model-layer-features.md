@@ -14,7 +14,7 @@ The entire surface goes through one endpoint: `POST /v1/messages`. Tools, struct
 
 Prompt caching is a **prefix match**: the cache key is the exact bytes of the rendered prompt up to each `cache_control` breakpoint, and the render order is fixed as `tools` → `system` → `messages`. Any byte change anywhere in the prefix invalidates everything after it. ([prompt-caching reference](https://platform.claude.com/docs/en/build-with-claude/prompt-caching))
 
-Economics that matter for a long agentic loop: cache **reads** cost ~0.1× base input price; cache **writes** cost 1.25× (5-min TTL) or 2× (1-hour TTL). An agentic build run re-sends the entire growing transcript on every turn, so without caching the harness pays full input price on the whole history every single step. With a breakpoint on the last block of the most-recently-appended turn, each step reads the prior prefix at 0.1×. ([prompt-caching reference](https://platform.claude.com/docs/en/build-with-claude/prompt-caching))
+Economics that matter for a long agentic loop: cache **reads** cost ~0.1× base input price; cache **writes** cost 1.25× (5-min TTL) or 2× (1-hour TTL). An agentic build run re-sends the entire growing transcript on every turn, so without caching the harness pays full input price on the whole history every single step. A rolling breakpoint on the last cacheable block of the newest message lets subsequent steps read the matching prefix at 0.1×. Thinking blocks cannot carry breakpoints. ([prompt-caching reference](https://platform.claude.com/docs/en/build-with-claude/prompt-caching))
 
 Knobs and constraints the harness must respect:
 

@@ -401,8 +401,6 @@ enum WireContentBlock<'a> {
     Thinking {
         thinking: &'a str,
         signature: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<CacheControl>,
     },
     RedactedThinking {
         data: &'a str,
@@ -464,18 +462,16 @@ fn tool_result_content<'a>(
 }
 
 impl WireContentBlock<'_> {
-    /// Attach a prompt-cache breakpoint to this block. Called on the LAST
-    /// content block of the LAST message to roll the cache forward as the
-    /// conversation grows.
-    fn set_cache_breakpoint(&mut self) {
-        let cc = Some(CacheControl::ephemeral());
-        match self {
-            WireContentBlock::Text { cache_control, .. }
-            | WireContentBlock::ToolUse { cache_control, .. }
-            | WireContentBlock::ToolResult { cache_control, .. }
-            | WireContentBlock::Thinking { cache_control, .. } => *cache_control = cc,
-            WireContentBlock::RedactedThinking { .. } => {}
-        }
+    /// Attach a breakpoint if this block supports one.
+    fn set_cache_breakpoint(&mut self) -> bool {
+        let cache_control = match self {
+            Self::Text { cache_control, .. }
+            | Self::ToolUse { cache_control, .. }
+            | Self::ToolResult { cache_control, .. } => cache_control,
+            Self::Thinking { .. } | Self::RedactedThinking { .. } => return false,
+        };
+        *cache_control = Some(CacheControl::ephemeral());
+        true
     }
 }
 
@@ -498,7 +494,7 @@ fn build_request_body<'a>(
 
     let mut messages: Vec<WireMessage<'a>> = req.messages.iter().map(map_message).collect();
 
-    // STABLE breakpoint: mark the last content block of the PENULTIMATE
+    // STABLE breakpoint: mark the last cacheable block of the PENULTIMATE
     // message, so the cached prefix ENDS BEFORE the part of the request that
     // varies between sibling calls.
     //
@@ -518,21 +514,15 @@ fn build_request_body<'a>(
     // call 2 read 0 and wrote 14,514 again; with this breakpoint added, call
     // 2 read 14,489 and wrote 25. Adding it did not increase the first
     // call's write — nested prefixes share, so the marginal cost is nil.
-    let penultimate = messages.len().checked_sub(2);
-    if let Some(index) = penultimate
-        && let Some(block) = messages[index].content.last_mut()
-    {
-        block.set_cache_breakpoint();
-    }
-
-    // ROLLING breakpoint: cache the growing conversation prefix by marking
-    // the LAST content block of the LAST message. Guarded so an empty
-    // messages slice or an empty content vec is a no-op (no panic, no
-    // breakpoint attached) — Anthropic rejects empty content anyway.
-    if let Some(last_msg) = messages.last_mut()
-        && let Some(last_block) = last_msg.content.last_mut()
-    {
-        last_block.set_cache_breakpoint();
+    // ROLLING breakpoint: mark the last cacheable block of the last message.
+    // Each message is searched independently, and thinking-only messages
+    // carry no breakpoint.
+    for message in messages.iter_mut().rev().take(2) {
+        message
+            .content
+            .iter_mut()
+            .rev()
+            .any(WireContentBlock::set_cache_breakpoint);
     }
 
     RequestBody {
@@ -609,7 +599,6 @@ fn map_message(m: &Message) -> WireMessage<'_> {
                         None => WireContentBlock::Thinking {
                             thinking: text,
                             signature: opaque,
-                            cache_control: None,
                         },
                     }),
                     ContentBlock::Reasoning { opaque: None, .. } => None,
@@ -1408,10 +1397,61 @@ mod tests {
         assert_eq!(
             body["messages"][0]["content"],
             json!([
-                {"type":"text","text":"text"},
+                {"type":"text","text":"text","cache_control":{"type":"ephemeral"}},
                 {"type":"redacted_thinking","data":REDACTED_DATA}
             ])
         );
+    }
+
+    #[test]
+    fn stable_breakpoint_skips_trailing_thinking() {
+        let p = params();
+        let thinking = ContentBlock::Reasoning {
+            text: "plan".into(),
+            opaque: Some("signature".into()),
+        };
+        let wire_thinking = json!({"type":"thinking","thinking":"plan","signature":"signature"});
+        for (assistant_content, expected_content) in [
+            (vec![thinking.clone()], json!([wire_thinking])),
+            (
+                vec![redacted_reasoning()],
+                json!([{"type":"redacted_thinking","data":REDACTED_DATA}]),
+            ),
+            (
+                vec![ContentBlock::Text("answer".into()), thinking],
+                json!([
+                    {"type":"text","text":"answer","cache_control":{"type":"ephemeral"}},
+                    wire_thinking
+                ]),
+            ),
+        ] {
+            let messages = [
+                Message::User {
+                    content: vec![UserBlock::Text("question".into())],
+                },
+                Message::Assistant {
+                    content: assistant_content,
+                },
+                Message::User {
+                    content: vec![UserBlock::Text("follow-up".into())],
+                },
+            ];
+            let req = TurnRequest {
+                messages: &messages,
+                ..stream_request(&p)
+            };
+            let body = serde_json::to_value(build_request_body("m", &req, None)).unwrap();
+            assert_eq!(
+                body["messages"],
+                json!([
+                    {"role":"user","content":[{"type":"text","text":"question"}]},
+                    {"role":"assistant","content":expected_content},
+                    {"role":"user","content":[
+                        {"type":"text","text":"follow-up","cache_control":{"type":"ephemeral"}}
+                    ]}
+                ])
+            );
+        }
     }
 
     #[test]
@@ -2493,13 +2533,9 @@ mod tests {
         assert_eq!(a_content[2]["thinking"], "trace");
         assert_eq!(a_content[2]["signature"], "sig-1");
 
-        // ROLLING breakpoint: only the LAST content block of the LAST message
-        // carries cache_control. In this test the last message is the
-        // assistant message, so the rolling breakpoint lands on a_content[2]
-        // (the surviving thinking block) — that is deliberate for this
-        // serialization unit test and MUST NOT be "fixed"; production's last
-        // pre-model message is always a user text/tool_result block.
-        assert_eq!(a_content[2]["cache_control"]["type"], "ephemeral");
+        // ROLLING breakpoint: the last cacheable block of the assistant
+        // message is the tool use before the trailing thinking block.
+        assert_eq!(a_content[1]["cache_control"]["type"], "ephemeral");
         // STABLE breakpoint: the last content block of the PENULTIMATE
         // message — here the user message's tool_result. This is the one that
         // survives when the final message varies between sibling calls.
@@ -2507,7 +2543,7 @@ mod tests {
         // No other block carries a breakpoint.
         assert_eq!(u_content[0]["cache_control"], Value::Null);
         assert_eq!(a_content[0]["cache_control"], Value::Null);
-        assert_eq!(a_content[1]["cache_control"], Value::Null);
+        assert_eq!(a_content[2]["cache_control"], Value::Null);
         // Budget: static system + stable penultimate + rolling last-block =
         // exactly 3, one under Anthropic's limit of four.
         let cc_count = body_text.matches("\"cache_control\"").count();
