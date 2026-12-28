@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.20.1 - 2026-12-28
+#### Bug Fixes
+- (**anthropic**) never put a cache breakpoint on a thinking block - (eb26050) - Jason Weddington
+#### Documentation
+- record that GTD dispatch and somnus are retired and name today's consumers - (256728c) - Jason Weddington, *Claude Opus 5.6*
+
+- - -
+
 ## 0.20.0 - 2026-12-27
 #### Features
 - (**harness**) let a tool result end a conversational turn - (24fc89b) - Jason Weddington
